@@ -91,7 +91,7 @@ DATABASES = {
         'NAME': 're_dashboard',
         'HOST':'localhost',
         'USER':'root',
-        'PASSWORD':'',
+        'PASSWORD':'root123',
         'PORT':3306,
     }
 }
