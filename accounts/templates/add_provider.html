@@ -229,15 +229,19 @@
                 {% endfor %}
               </div>
               <div>
-                <div class="mapping-column-title">Discarded file columns</div>
+                <div class="mapping-column-title">Discarded file columns and cell labels</div>
                 <div class="discard-zone" data-discard-zone>
                   {% for header in sheet.headers %}
                   <div class="column-tile"
                        draggable="true"
-                       data-source-header="{{ header.name }}"
+                       data-source-header="{{ header.source_header }}"
                        data-source-index="{{ header.index }}"
-                       data-initial-mapping="{{ header.mapped_to }}">
+                       data-initial-mapping="{{ header.mapped_to }}"
+                       title="Saved source header: {{ header.source_header }}">
                     {{ header.name }}
+                    {% if header.name != header.source_header %}
+                    <small class="mapping-help d-block">Saved header: {{ header.source_header }}</small>
+                    {% endif %}
                     <input type="hidden"
                            name="map_{{ sheet.index }}_{{ header.index }}"
                            value="{{ header.mapped_to }}">

@@ -1,7 +1,7 @@
 from django.test import SimpleTestCase
 import pandas as pd
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from accounts.breakdown_mapping import canonicalize_breakdown_dataframe
 from accounts.breakdown_event_category import (
@@ -13,8 +13,17 @@ from accounts.breakdown_ingestion import (
     deduplicate_breakdown_dataframe,
     enqueue_breakdown_classification_jobs,
 )
-from accounts.models import BreakdownClassificationJob
-from accounts.views import _clean_structure_header, _suggest_breakdown_mapping
+from accounts.models import BreakdownClassificationJob, Provider
+from accounts.views import (
+    _clean_structure_header,
+    _build_breakdown_mapping_options,
+    _create_provider_structure_tables,
+    _find_breakdown_source_indexes,
+    _has_breakdown_related_content,
+    _provider_structure_sheet_type,
+    _read_provider_structure_sheet,
+    _suggest_breakdown_mapping,
+)
 
 
 class MappingRecord:
@@ -24,6 +33,252 @@ class MappingRecord:
 
 
 class BreakdownStructureMappingTests(SimpleTestCase):
+    def test_structure_reader_skips_title_and_blank_rows_before_headers(self):
+        dataframe = pd.DataFrame([
+            ["Provider generation structure", None, None],
+            [None, None, None],
+            ["Generation Date", "WTG No.", "Error Description"],
+            ["2026-01-01", "WTG-1", "Gearbox issue"],
+        ])
+
+        result = _read_provider_structure_sheet(dataframe)
+
+        self.assertEqual(
+            list(result.columns),
+            ["Generation Date", "WTG No.", "Error Description"],
+        )
+
+    def test_scanned_cell_options_include_all_rows_before_numeric_row(self):
+        dataframe = pd.DataFrame([
+            ["Provider generation structure", None, None],
+            ["Date", "Error Description", "WTG"],
+            ["Date field", "Remarks field", "Asset field"],
+            ["generation date", "Gearbox error", "WTG-001"],
+            ["generation date", "Gearbox error", "WTG-001"],
+            [pd.Timestamp("2026-01-01"), "hidden remarks", "WTG-002"],
+            [100, "after numeric", "WTG-003"],
+        ])
+        structure = _read_provider_structure_sheet(dataframe)
+        headers = [_clean_structure_header(header) for header in structure.columns]
+        options = _build_breakdown_mapping_options(
+            headers,
+            structure,
+            include_cell_values=_has_breakdown_related_content(structure),
+        )
+
+        self.assertIn(
+            ("hidden remarks", "hidden_remarks"),
+            [(option["name"], option["source_header"]) for option in options],
+        )
+        self.assertIn(
+            "Provider generation structure",
+            [option["name"] for option in options],
+        )
+        self.assertEqual(
+            [option["name"] for option in options].count("Gearbox error"),
+            2,
+        )
+        option_names = [option["name"] for option in options]
+        self.assertIn("hidden remarks", option_names)
+        self.assertIn("2026-01-01 00:00:00", option_names)
+        self.assertNotIn("after numeric", option_names)
+        self.assertIn("Error Description", option_names)
+
+        numeric_stop = pd.DataFrame([
+            ["Date", "Error Description"],
+            ["remarks label", "description label"],
+            [100, "hidden error label"],
+        ])
+        numeric_structure = _read_provider_structure_sheet(numeric_stop)
+        numeric_headers = [
+            _clean_structure_header(header)
+            for header in numeric_structure.columns
+        ]
+        numeric_options = _build_breakdown_mapping_options(
+            numeric_headers,
+            numeric_structure,
+            include_cell_values=True,
+        )
+        self.assertNotIn(
+            "hidden error label",
+            [option["name"] for option in numeric_options],
+        )
+
+    def test_scanned_cell_options_continue_after_five_consecutive_blank_columns(self):
+        dataframe = pd.DataFrame([
+            [
+                "Column A", "Column B", "Column C", "Column D", "Column E",
+                "Column F", "Column G", "Column H", "Column I", "Column J",
+            ],
+            ["A", None, "B", None, None, None, None, None, "C", "D"],
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        ])
+        structure = _read_provider_structure_sheet(dataframe)
+        headers = [_clean_structure_header(header) for header in structure.columns]
+        options = _build_breakdown_mapping_options(
+            headers,
+            structure,
+            include_cell_values=True,
+        )
+
+        self.assertEqual(
+            [option["name"] for option in options],
+            [
+                "Column A", "Column B", "Column C", "Column D", "Column E",
+                "Column F", "Column G", "Column H", "Column I", "Column J",
+                "A", "B", "C", "D",
+            ],
+        )
+
+    def test_scanned_cell_options_continue_after_four_consecutive_blank_columns(self):
+        dataframe = pd.DataFrame([
+            ["Column A", "Column B", "Column C", "Column D", "Column E", "Column F", "Column G", "Column H"],
+            ["A", None, "B", None, None, None, None, "C"],
+            [1, 2, 3, 4, 5, 6, 7, 8],
+        ])
+        structure = _read_provider_structure_sheet(dataframe)
+        headers = [_clean_structure_header(header) for header in structure.columns]
+        options = _build_breakdown_mapping_options(
+            headers,
+            structure,
+            include_cell_values=True,
+        )
+
+        self.assertEqual(
+            [option["name"] for option in options],
+            [
+                "Column A", "Column B", "Column C", "Column D",
+                "Column E", "Column F", "Column G", "Column H",
+                "A", "B", "C",
+            ],
+        )
+
+    def test_breakdown_summary_sheet_is_ignored(self):
+        self.assertIsNone(_provider_structure_sheet_type("Breakdown Summary"))
+        self.assertIsNone(_provider_structure_sheet_type("BREAKDOWN_SUMMARY"))
+        self.assertIsNone(_provider_structure_sheet_type("Generation Summary"))
+        self.assertEqual(_provider_structure_sheet_type("Breakdown Data"), "breakdown")
+        self.assertEqual(_provider_structure_sheet_type("Error Log"), "breakdown")
+        self.assertEqual(_provider_structure_sheet_type("Remarks"), "breakdown")
+        self.assertEqual(_provider_structure_sheet_type("Description"), "breakdown")
+
+    def test_explicit_error_sheet_takes_priority_over_header_fallback(self):
+        sheets = [
+            {"name": "Generation", "headers": ["date", "remarks"]},
+            {"name": "Error Log", "headers": ["date", "description"]},
+        ]
+
+        self.assertEqual(_find_breakdown_source_indexes(sheets), [1])
+
+    def test_generation_named_sheet_is_used_for_breakdown_header_fallback(self):
+        sheets = [
+            {"name": "Breakdown Summary", "headers": ["remarks"]},
+            {"name": "WTG Generation", "headers": ["date", "error_description"]},
+            {"name": "DGR", "headers": ["fault"]},
+        ]
+
+        self.assertEqual(_find_breakdown_source_indexes(sheets), [1])
+
+    def test_related_content_in_next_15_rows_triggers_mapping_with_all_headers(self):
+        dataframe = pd.DataFrame(
+            [["normal data"]] * 14 + [["gearbox error reported"]]
+        )
+        sheets = [{
+            "name": "Generation",
+            "headers": ["date", "wtg", "component", "status"],
+            "has_breakdown_related_content": _has_breakdown_related_content(dataframe),
+        }]
+
+        self.assertEqual(_find_breakdown_source_indexes(sheets), [0])
+        self.assertEqual(
+            sheets[0]["headers"],
+            ["date", "wtg", "component", "status"],
+        )
+        self.assertFalse(
+            _has_breakdown_related_content(
+                pd.DataFrame([["normal data"]] * 15 + [["error in row 16"]])
+            )
+        )
+
+    def test_first_non_summary_sheet_is_fallback_when_no_generation_name_exists(self):
+        sheets = [
+            {"name": "Summary", "headers": ["remarks"]},
+            {"name": "Provider Data", "headers": ["date", "remarks"]},
+            {"name": "Other Data", "headers": ["description"]},
+        ]
+
+        self.assertEqual(_find_breakdown_source_indexes(sheets), [1])
+
+    def test_generation_sheet_creates_both_generation_and_breakdown_tables(self):
+        pending = {
+            "provider_name": "senvion",
+            "selected_username": "test_user",
+            "user_id": 1,
+            "energy_type_name": "wind",
+            "breakdown_source_sheet_index": 0,
+            "mappings": {
+                "0": {
+                    "date": "gen_date",
+                    "wtg": "loc_no",
+                    "error_description": "breakdown_remarks",
+                },
+            },
+            "sheets": [{
+                "name": "Generation",
+                "headers": ["date", "wtg", "error_description"],
+            }],
+        }
+
+        with (
+            patch(
+                "accounts.views.Provider.objects.get_or_create",
+                return_value=(Provider(name="senvion"), True),
+            ),
+            patch(
+                "accounts.views.UserProvider.objects.get_or_create",
+                return_value=(MagicMock(), True),
+            ),
+            patch("accounts.views.ProviderColumnMapping.objects.filter"),
+            patch("accounts.views.ProviderColumnMapping.objects.bulk_create"),
+            patch("accounts.views.connection"),
+        ):
+            tables = _create_provider_structure_tables(pending)
+
+        self.assertEqual(
+            tables,
+            [
+                "test_user_senvion_wind",
+                "test_user_senvion_wind_breakdowndata",
+            ],
+        )
+
+    def test_provider_structure_returns_each_created_table_once(self):
+        pending = {
+            "provider_name": "senvion",
+            "selected_username": "test_user",
+            "user_id": 1,
+            "energy_type_name": "wind",
+            "sheets": [
+                {"name": f"Sheet{index}", "headers": ["date", f"column_{index}"]}
+                for index in range(5)
+            ],
+        }
+
+        with (
+            patch(
+                "accounts.views.Provider.objects.get_or_create",
+                return_value=(MagicMock(), True),
+            ),
+            patch(
+                "accounts.views.UserProvider.objects.get_or_create",
+                return_value=(MagicMock(), True),
+            ),
+            patch("accounts.views.connection"),
+        ):
+            tables = _create_provider_structure_tables(pending)
+
+        self.assertEqual(tables, ["test_user_senvion_wind"])
+
     def test_oem_category_shorthands_are_normalized(self):
         self.assertEqual(normalize_event_category("pm"), "SCHEDULED")
         self.assertEqual(

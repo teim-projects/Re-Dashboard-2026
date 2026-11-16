@@ -254,6 +254,7 @@ from accounts.models import Provider, EnergyType
 import pandas as pd
 import os
 import re
+
 try:
     import xlrd
 except ImportError:
@@ -367,18 +368,189 @@ def _clean_structure_header(value):
     return re.sub(r"\W+", "_", str(value).strip()).lower().strip("_")[:255]
 
 
+BREAKDOWN_RELATED_TERMS = {
+    "remark", "remarks", "error", "errors", "description", "descriptions",
+    "breakdown", "fault", "faults", "failure", "failures", "incident",
+    "incidents",
+}
+
+
+def _provider_structure_sheet_type(sheet_name):
+    name_parts = re.findall(r"[a-z0-9]+", str(sheet_name).lower())
+    if "summary" in name_parts:
+        return None
+    if BREAKDOWN_RELATED_TERMS.intersection(name_parts):
+        return "breakdown"
+    return "main"
+
+
+def _is_generation_structure_sheet(sheet_name):
+    name_parts = set(re.findall(r"[a-z0-9]+", str(sheet_name).lower()))
+    return bool(
+        name_parts
+        & {"generation", "gen", "wtg", "dgr", "turbine", "wind", "daily"}
+    )
+
+
+def _has_breakdown_related_headers(headers):
+    return any(
+        BREAKDOWN_RELATED_TERMS.intersection(
+            re.findall(r"[a-z0-9]+", str(header).lower())
+        )
+        for header in headers
+    )
+
+
+def _has_breakdown_related_content(dataframe):
+    for row_index, row in enumerate(_iter_provider_structure_rows(dataframe)):
+        if row_index >= 15:
+            break
+        for value in row:
+            if pd.isna(value):
+                continue
+            if BREAKDOWN_RELATED_TERMS.intersection(
+                re.findall(r"[a-z0-9]+", str(value).lower())
+            ):
+                return True
+    return False
+
+
+def _iter_provider_structure_rows(dataframe):
+    yield from dataframe.attrs.get("structure_prefix_rows", [])
+    header_row = dataframe.attrs.get("structure_header_row")
+    if header_row is not None:
+        yield header_row
+    yield from dataframe.itertuples(index=False, name=None)
+
+
+def _is_pure_numeric_value(value):
+    if pd.isna(value):
+        return False
+    text = str(value).strip()
+    return bool(re.fullmatch(
+        r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?",
+        text,
+    ))
+
+
+def _build_breakdown_mapping_options(
+    headers,
+    dataframe,
+    include_cell_values,
+):
+    suggestions = _suggest_breakdown_mapping(headers)
+    header_options = [
+        {
+            "name": header,
+            "source_header": header,
+            "index": option_index,
+            "mapped_to": suggestions.get(header, ""),
+        }
+        for option_index, header in enumerate(headers)
+    ]
+    if not include_cell_values:
+        return header_options
+
+    cell_options = []
+    for row in _iter_provider_structure_rows(dataframe):
+        if any(_is_pure_numeric_value(value) for value in row):
+            break
+        for value in row:
+            if not pd.isna(value):
+                name = str(value).strip()
+                if name:
+                    cell_options.append({
+                        "name": name,
+                        "source_header": _clean_structure_header(name),
+                        "index": len(cell_options),
+                        "mapped_to": "",
+                        "cell_text_option": True,
+                    })
+    return cell_options or header_options
+
+
+def _find_breakdown_source_indexes(sheets):
+    explicit_indexes = [
+        index
+        for index, sheet in enumerate(sheets)
+        if _provider_structure_sheet_type(sheet["name"]) == "breakdown"
+    ]
+    if explicit_indexes:
+        return explicit_indexes
+
+    eligible_indexes = [
+        index
+        for index, sheet in enumerate(sheets)
+        if _provider_structure_sheet_type(sheet["name"]) == "main"
+    ]
+    if not eligible_indexes:
+        return []
+
+    named_indexes = [
+        index
+        for index in eligible_indexes
+        if _is_generation_structure_sheet(sheets[index]["name"])
+    ]
+    source_index = named_indexes[0] if named_indexes else eligible_indexes[0]
+    source_sheet = sheets[source_index]
+    if (
+        _has_breakdown_related_headers(source_sheet["headers"])
+        or source_sheet.get("has_breakdown_related_content", False)
+    ):
+        return [source_index]
+    return []
+
+
+def _read_provider_structure_sheet(dataframe):
+    first_nonempty_row = None
+    header_row = None
+    for row_index, row in enumerate(dataframe.itertuples(index=False, name=None)):
+        values = [
+            value for value in row
+            if not pd.isna(value) and (not isinstance(value, str) or value.strip())
+        ]
+        if values and first_nonempty_row is None:
+            first_nonempty_row = row_index
+        if len(values) > 1:
+            header_row = row_index
+            break
+
+    if header_row is None:
+        header_row = first_nonempty_row
+    if header_row is None:
+        return pd.DataFrame()
+
+    headers = [
+        "" if pd.isna(value) else str(value).strip()
+        for value in dataframe.iloc[header_row].tolist()
+    ]
+    result = dataframe.iloc[header_row + 1:].copy()
+    result.columns = headers
+    result.attrs["structure_prefix_rows"] = [
+        tuple(row)
+        for row in dataframe.iloc[:header_row].itertuples(index=False, name=None)
+    ]
+    result.attrs["structure_header_row"] = tuple(headers)
+    return result
+
+
 def _read_provider_structure(file_path, file_ext):
     if file_ext == ".csv":
-        return {"main": pd.read_csv(file_path)}
-    if file_ext in {".xlsx", ".xlsm"}:
-        return pd.read_excel(file_path, sheet_name=None, engine="openpyxl")
-    if file_ext == ".xlsb":
-        return pd.read_excel(file_path, sheet_name=None, engine="pyxlsb")
-    if file_ext == ".ods":
-        return pd.read_excel(file_path, sheet_name=None, engine="odf")
-    if file_ext == ".xls":
-        return pd.read_excel(file_path, sheet_name=None, engine="xlrd")
-    raise ValueError(f"Unsupported file type: {file_ext}")
+        sheets = {"main": pd.read_csv(file_path, header=None)}
+    elif file_ext in {".xlsx", ".xlsm"}:
+        sheets = pd.read_excel(file_path, sheet_name=None, header=None, engine="openpyxl")
+    elif file_ext == ".xlsb":
+        sheets = pd.read_excel(file_path, sheet_name=None, header=None, engine="pyxlsb")
+    elif file_ext == ".ods":
+        sheets = pd.read_excel(file_path, sheet_name=None, header=None, engine="odf")
+    elif file_ext == ".xls":
+        sheets = pd.read_excel(file_path, sheet_name=None, header=None, engine="xlrd")
+    else:
+        raise ValueError(f"Unsupported file type: {file_ext}")
+    return {
+        sheet_name: _read_provider_structure_sheet(dataframe)
+        for sheet_name, dataframe in sheets.items()
+    }
 
 
 def _suggest_breakdown_mapping(headers):
@@ -406,86 +578,93 @@ def _create_provider_structure_tables(pending):
     mappings_by_sheet = pending.get("mappings", {})
 
     for sheet_index, sheet in enumerate(pending["sheets"]):
-        if not sheet["headers"]:
+        sheet_type = _provider_structure_sheet_type(sheet["name"])
+        if not sheet["headers"] or sheet_type is None:
             continue
-        is_breakdown = "breakdown" in sheet["name"].strip().lower()
         base_name = f"{selected_username}_{provider_name}_{energy_type_name}"
-        table_name = f"{base_name}_breakdowndata" if is_breakdown else base_name
+        is_fallback_source = pending.get("breakdown_source_sheet_index") == sheet_index
+        table_types = []
+        if sheet_type == "main":
+            table_types.append(False)
+        if sheet_type == "breakdown" or is_fallback_source:
+            table_types.append(True)
 
-        if is_breakdown:
-            mapping = mappings_by_sheet.get(str(sheet_index), {})
-            selected = list(mapping.items())
-            required = REQUIRED_BREAKDOWN_FIELDS
-            mapped_canonical = {canonical for _, canonical in selected}
-            missing = required - mapped_canonical
-            if missing:
-                raise ValueError(
-                    "Map a source column to each required field before continuing: "
-                    + ", ".join(sorted(missing))
-                )
-            column_defs = [
-                f"`{field['name']}` {field['sql']}"
-                for field in BREAKDOWN_CANONICAL_FIELDS
-            ]
-        else:
-            headers = list(dict.fromkeys(sheet["headers"]))
-            if "solar" in energy_type_name:
-                for required_header in ("date", "site", "location"):
-                    if required_header not in headers:
-                        headers.append(required_header)
-            column_defs = []
-            for header in headers:
-                if "solar" in energy_type_name and header == "date":
-                    column_defs.append("`date` DATE NULL")
-                elif "solar" in energy_type_name and header in {"site", "location"}:
-                    column_defs.append(f"`{header}` VARCHAR(255) NULL")
-                else:
-                    column_defs.append(f"`{header}` TEXT NULL")
-
-        column_names = {definition.split("`", 2)[1] for definition in column_defs}
-        for metadata_column in ("provider", "energy_type", "uploaded_by"):
-            if metadata_column not in column_names:
-                column_defs.append(f"`{metadata_column}` TEXT NULL")
-
-        if "solar" in energy_type_name and not is_breakdown:
-            create_sql = f"""
-                CREATE TABLE IF NOT EXISTS `{table_name}` (
-                    `id` INT AUTO_INCREMENT PRIMARY KEY,
-                    {", ".join(column_defs)},
-                    UNIQUE KEY uniq_record (`date`, `site`, `location`)
-                )
-            """
-        else:
-            create_sql = f"""
-                CREATE TABLE IF NOT EXISTS `{table_name}` (
-                    `id` INT AUTO_INCREMENT PRIMARY KEY,
-                    {", ".join(column_defs)}
-                )
-            """
-        with connection.cursor() as cursor:
-            cursor.execute(create_sql)
+        for is_breakdown in table_types:
+            table_name = f"{base_name}_breakdowndata" if is_breakdown else base_name
             if is_breakdown:
-                cursor.execute(f"SHOW COLUMNS FROM `{table_name}`")
-                existing_columns = {row[0].lower() for row in cursor.fetchall()}
-                for field in BREAKDOWN_CANONICAL_FIELDS:
-                    if field["name"] not in existing_columns:
-                        cursor.execute(
-                            f"ALTER TABLE `{table_name}` ADD COLUMN "
-                            f"`{field['name']}` {field['sql']}"
-                        )
-                ProviderColumnMapping.objects.filter(table_name=table_name).delete()
-                ProviderColumnMapping.objects.bulk_create([
-                    ProviderColumnMapping(
-                        table_name=table_name,
-                        source_header=source,
-                        canonical_header=canonical,
-                        user_id=pending["user_id"],
-                        provider=provider_obj,
+                mapping = mappings_by_sheet.get(str(sheet_index), {})
+                selected = list(mapping.items())
+                missing = REQUIRED_BREAKDOWN_FIELDS - {
+                    canonical for _, canonical in selected
+                }
+                if missing:
+                    raise ValueError(
+                        "Map a source column to each required field before continuing: "
+                        + ", ".join(sorted(missing))
                     )
-                    for source, canonical in selected
-                ])
-        created_tables.append(table_name)
-    return created_tables
+                column_defs = [
+                    f"`{field['name']}` {field['sql']}"
+                    for field in BREAKDOWN_CANONICAL_FIELDS
+                ]
+            else:
+                headers = list(dict.fromkeys(sheet["headers"]))
+                if "solar" in energy_type_name:
+                    for required_header in ("date", "site", "location"):
+                        if required_header not in headers:
+                            headers.append(required_header)
+                column_defs = []
+                for header in headers:
+                    if "solar" in energy_type_name and header == "date":
+                        column_defs.append("`date` DATE NULL")
+                    elif "solar" in energy_type_name and header in {"site", "location"}:
+                        column_defs.append(f"`{header}` VARCHAR(255) NULL")
+                    else:
+                        column_defs.append(f"`{header}` TEXT NULL")
+
+            column_names = {definition.split("`", 2)[1] for definition in column_defs}
+            for metadata_column in ("provider", "energy_type", "uploaded_by"):
+                if metadata_column not in column_names:
+                    column_defs.append(f"`{metadata_column}` TEXT NULL")
+
+            if "solar" in energy_type_name and not is_breakdown:
+                create_sql = f"""
+                    CREATE TABLE IF NOT EXISTS `{table_name}` (
+                        `id` INT AUTO_INCREMENT PRIMARY KEY,
+                        {", ".join(column_defs)},
+                        UNIQUE KEY uniq_record (`date`, `site`, `location`)
+                    )
+                """
+            else:
+                create_sql = f"""
+                    CREATE TABLE IF NOT EXISTS `{table_name}` (
+                        `id` INT AUTO_INCREMENT PRIMARY KEY,
+                        {", ".join(column_defs)}
+                    )
+                """
+            with connection.cursor() as cursor:
+                cursor.execute(create_sql)
+                if is_breakdown:
+                    cursor.execute(f"SHOW COLUMNS FROM `{table_name}`")
+                    existing_columns = {row[0].lower() for row in cursor.fetchall()}
+                    for field in BREAKDOWN_CANONICAL_FIELDS:
+                        if field["name"] not in existing_columns:
+                            cursor.execute(
+                                f"ALTER TABLE `{table_name}` ADD COLUMN "
+                                f"`{field['name']}` {field['sql']}"
+                            )
+                    ProviderColumnMapping.objects.filter(table_name=table_name).delete()
+                    ProviderColumnMapping.objects.bulk_create([
+                        ProviderColumnMapping(
+                            table_name=table_name,
+                            source_header=source,
+                            canonical_header=canonical,
+                            user_id=pending["user_id"],
+                            provider=provider_obj,
+                        )
+                        for source, canonical in selected
+                    ])
+            created_tables.append(table_name)
+    return list(dict.fromkeys(created_tables))
 
 
 @login_required
@@ -562,10 +741,35 @@ def add_provider_with_structure(request):
                 )
                 pending_sheets = []
                 for sheet_name, dataframe in sheets.items():
-                    headers = [_clean_structure_header(header) for header in dataframe.columns]
-                    headers = [header for header in headers if header]
+                    if _provider_structure_sheet_type(sheet_name) is None:
+                        continue
+                    header_entries = [
+                        (column_index, _clean_structure_header(header))
+                        for column_index, header in enumerate(dataframe.columns)
+                    ]
+                    header_entries = [
+                        (column_index, header)
+                        for column_index, header in header_entries
+                        if header
+                    ]
+                    headers = [header for _, header in header_entries]
                     if headers:
-                        pending_sheets.append({"name": str(sheet_name), "headers": headers})
+                        has_related_content = _has_breakdown_related_content(dataframe)
+                        pending_sheets.append({
+                            "name": str(sheet_name),
+                            "headers": headers,
+                            "has_breakdown_related_content": has_related_content,
+                            "mapping_options": _build_breakdown_mapping_options(
+                                headers,
+                                dataframe,
+                                include_cell_values=False,
+                            ),
+                            "cell_mapping_options": _build_breakdown_mapping_options(
+                                headers,
+                                dataframe,
+                                include_cell_values=has_related_content,
+                            ),
+                        })
                 if not pending_sheets:
                     raise ValueError("The uploaded file does not contain any column headers.")
             except Exception as error:
@@ -581,22 +785,37 @@ def add_provider_with_structure(request):
                 "energy_type_name": energy_type_name,
                 "sheets": pending_sheets,
             }
+            breakdown_sheet_indexes = _find_breakdown_source_indexes(pending_sheets)
+            fallback_breakdown_index = next(
+                (
+                    index for index in breakdown_sheet_indexes
+                    if _provider_structure_sheet_type(pending_sheets[index]["name"]) == "main"
+                ),
+                None,
+            )
+            if fallback_breakdown_index is not None:
+                pending["breakdown_source_sheet_index"] = fallback_breakdown_index
+                fallback_sheet = pending_sheets[fallback_breakdown_index]
+                fallback_options = fallback_sheet["cell_mapping_options"]
+                fallback_sheet["mapping_options"] = fallback_options
+                cell_text_headers = [
+                    option["source_header"]
+                    for option in fallback_options
+                    if option.get("cell_text_option")
+                ]
+                if cell_text_headers:
+                    fallback_sheet["headers"] = cell_text_headers
+            for sheet in pending_sheets:
+                sheet.pop("cell_mapping_options", None)
+
             breakdown_sheets = []
             for sheet_index, sheet in enumerate(pending_sheets):
-                if "breakdown" not in sheet["name"].strip().lower():
+                if sheet_index not in breakdown_sheet_indexes:
                     continue
-                suggestions = _suggest_breakdown_mapping(sheet["headers"])
                 breakdown_sheets.append({
                     "index": sheet_index,
                     "name": sheet["name"],
-                    "headers": [
-                        {
-                            "index": header_index,
-                            "name": header,
-                            "mapped_to": suggestions.get(header, ""),
-                        }
-                        for header_index, header in enumerate(sheet["headers"])
-                    ],
+                    "headers": sheet["mapping_options"],
                 })
 
             if not breakdown_sheets:
@@ -640,12 +859,25 @@ def add_provider_with_structure(request):
             mappings = {}
             try:
                 for sheet_index, sheet in enumerate(pending["sheets"]):
-                    if "breakdown" not in sheet["name"].strip().lower():
+                    if (
+                        _provider_structure_sheet_type(sheet["name"]) != "breakdown"
+                        and pending.get("breakdown_source_sheet_index") != sheet_index
+                    ):
                         continue
                     mapping = {}
                     used_canonical = set()
-                    for header_index, source_header in enumerate(sheet["headers"]):
-                        canonical = request.POST.get(f"map_{sheet_index}_{header_index}", "").strip()
+                    mapping_options = sheet.get("mapping_options") or [
+                        {
+                            "index": index,
+                            "source_header": source_header,
+                        }
+                        for index, source_header in enumerate(sheet["headers"])
+                    ]
+                    for option in mapping_options:
+                        source_header = option["source_header"]
+                        canonical = request.POST.get(
+                            f"map_{sheet_index}_{option['index']}", ""
+                        ).strip()
                         if not canonical:
                             continue
                         canonical_field = next(
@@ -659,6 +891,13 @@ def add_provider_with_structure(request):
                         )
                         if not canonical_field:
                             raise ValueError(f"Invalid canonical field selected for '{source_header}'.")
+                        if source_header in mapping:
+                            if mapping[source_header] != canonical:
+                                raise ValueError(
+                                    f"Multiple options refer to source column '{source_header}' "
+                                    "but are mapped to different fields."
+                                )
+                            continue
                         if (
                             canonical in used_canonical
                             and canonical not in MULTI_SOURCE_BREAKDOWN_FIELDS
@@ -752,8 +991,10 @@ def add_provider_with_structure(request):
                 if df.empty:
                     continue
 
-                sheet_clean = sheet_name.strip().lower()
-                if "breakdown" in sheet_clean:
+                sheet_type = _provider_structure_sheet_type(sheet_name)
+                if sheet_type is None:
+                    continue
+                if sheet_type == "breakdown":
                     table_name = f"{selected_username.lower()}_{provider_name}_{energy_type_name}_breakdowndata"
                 else:
                     table_name = f"{selected_username.lower()}_{provider_name}_{energy_type_name}"
