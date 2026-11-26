@@ -148,6 +148,13 @@
 
     <!-- Filter Buttons -->
     <div class="d-flex flex-wrap gap-2 align-items-center">
+      <form method="get" class="d-flex align-items-center gap-2">
+        <label for="dashboardEnergyType" class="small fw-semibold mb-0">Energy</label>
+        <select id="dashboardEnergyType" name="energy_type" class="form-select form-select-sm" onchange="this.form.submit()">
+          <option value="wind" {% if energy_type == "wind" %}selected{% endif %}>Wind</option>
+          <option value="solar" {% if energy_type == "solar" %}selected{% endif %}>Solar</option>
+        </select>
+      </form>
       <button type="button" class="btn btn-sm btn-white border shadow-sm px-3 py-1 rounded-pill" data-bs-toggle="modal" data-bs-target="#dateRangeModal">
         <i class="fas fa-calendar-alt text-primary me-1"></i> Date Range
       </button>
@@ -155,7 +162,7 @@
         <i class="fas fa-industry text-info me-1"></i> OEM Provider
       </button>
       <button type="button" class="btn btn-sm btn-white border shadow-sm px-3 py-1 rounded-pill" data-bs-toggle="modal" data-bs-target="#wtgModal">
-        <i class="fas fa-fan text-success me-1"></i> WTG Select
+        <i class="fas fa-fan text-success me-1"></i> {% if energy_type == "solar" %}Asset Select{% else %}WTG Select{% endif %}
       </button>
       <a href="{% url 'breakdown_analysis' %}" class="btn btn-sm btn-outline-primary px-3 py-1 rounded-pill">
         <i class="fas fa-chart-line me-1"></i> Pareto 80/20 View
@@ -167,9 +174,10 @@
   </div>
 
   <!-- ACTIVE FILTERS BAR -->
-  {% if date_from or date_to or selected_providers or selected_wtgs %}
+  {% if date_from or date_to or selected_providers or selected_wtgs or energy_type == "solar" %}
   <div class="d-flex flex-wrap gap-2 mb-4 align-items-center bg-white p-2 px-3 rounded-3 border">
     <span class="text-muted small fw-semibold"><i class="fas fa-filter text-primary me-1"></i> Active Filters:</span>
+    {% if energy_type == "solar" %}<span class="filter-chip">Energy: Solar</span>{% endif %}
     {% if date_from and date_to %}
       <span class="filter-chip"><i class="far fa-calendar"></i> {{ date_from }} to {{ date_to }}</span>
     {% endif %}
@@ -177,7 +185,7 @@
       <span class="filter-chip"><i class="fas fa-industry"></i> OEM: {{ p }}</span>
     {% endfor %}
     {% for w in selected_wtgs %}
-      <span class="filter-chip"><i class="fas fa-fan"></i> WTG: {{ w }}</span>
+      <span class="filter-chip"><i class="fas fa-fan"></i> {% if energy_type == "solar" %}Asset{% else %}WTG{% endif %}: {{ w }}</span>
     {% endfor %}
   </div>
   {% endif %}
@@ -203,9 +211,9 @@
       <div class="kpi-card worst-wtg">
         <div class="d-flex justify-content-between align-items-start">
           <div>
-            <div class="kpi-title">Top Impact Turbine</div>
+            <div class="kpi-title">Top Impact {% if energy_type == "solar" %}Solar Asset{% else %}Turbine{% endif %}</div>
             <div class="kpi-value text-warning">{{ kpi_worst_hrs|floatformat:1|intcomma }} <span style="font-size: 1rem; font-weight: 500;">hrs</span></div>
-            <div class="kpi-subtext"><i class="fas fa-exclamation-triangle text-warning me-1"></i> WTG: <strong>{{ kpi_worst_wtg }}</strong></div>
+            <div class="kpi-subtext"><i class="fas fa-exclamation-triangle text-warning me-1"></i> {% if energy_type == "solar" %}Asset{% else %}WTG{% endif %}: <strong>{{ kpi_worst_wtg }}</strong></div>
           </div>
           <div class="p-2 bg-amber-50 text-warning rounded-3">
             <i class="fas fa-triangle-exclamation fa-lg"></i>
@@ -316,18 +324,18 @@
     </div>
   </div>
 
-  <!-- TURBINE BREAKDOWN TABLE -->
+  <!-- ASSET BREAKDOWN TABLE -->
   <div class="table-card">
     <div class="d-flex justify-content-between align-items-center mb-3">
-      <h5 class="fw-bold text-dark m-0"><i class="fas fa-table me-2 text-danger"></i>Turbine Breakdown Ledger</h5>
-      <span class="badge bg-light text-muted border px-3 py-2">Total Turbines: {{ table_data|length }}</span>
+      <h5 class="fw-bold text-dark m-0"><i class="fas fa-table me-2 text-danger"></i>{% if energy_type == "solar" %}Solar Asset{% else %}Turbine{% endif %} Breakdown Ledger</h5>
+      <span class="badge bg-light text-muted border px-3 py-2">Total {% if energy_type == "solar" %}Assets{% else %}Turbines{% endif %}: {{ table_data|length }}</span>
     </div>
     <div class="table-responsive">
       <table id="bdTable" class="table table-hover align-middle w-100">
         <thead class="table-light">
           <tr>
             <th style="width: 60px;">Rank</th>
-            <th>Turbine ID</th>
+            <th>{% if energy_type == "solar" %}Asset ID{% else %}Turbine ID{% endif %}</th>
             <th>OEM Provider</th>
             <th>Total Downtime Hours</th>
             <th>Trip Count</th>
@@ -340,9 +348,13 @@
           <tr>
             <td class="fw-bold text-center">{{ row.rank }}</td>
             <td class="fw-bold text-primary">
+              {% if energy_type == "solar" %}
+              <span><i class="fas fa-solar-panel me-1 text-muted"></i>{{ row.wtg }}</span>
+              {% else %}
               <a href="{% url 'wind_drill_down' %}?wtg={{ row.wtg }}" class="text-decoration-none">
                 <i class="fas fa-fan me-1 text-muted"></i>{{ row.wtg }}
               </a>
+              {% endif %}
             </td>
             <td><span class="badge bg-light text-dark border">{{ row.oem }}</span></td>
             <td class="fw-bold text-danger">{{ row.hours|floatformat:1|intcomma }} hrs</td>
@@ -371,6 +383,7 @@
   <div class="modal-dialog">
     <div class="modal-content">
       <form method="get">
+        <input type="hidden" name="energy_type" value="{{ energy_type }}">
         <div class="modal-header">
           <h5 class="modal-title fw-bold">Select Date Range</h5>
           <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
@@ -397,6 +410,7 @@
   <div class="modal-dialog">
     <div class="modal-content">
       <form method="get">
+        <input type="hidden" name="energy_type" value="{{ energy_type }}">
         <div class="modal-header">
           <h5 class="modal-title fw-bold">Filter by OEM Provider</h5>
           <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
@@ -422,8 +436,9 @@
   <div class="modal-dialog">
     <div class="modal-content">
       <form method="get">
+        <input type="hidden" name="energy_type" value="{{ energy_type }}">
         <div class="modal-header">
-          <h5 class="modal-title fw-bold">Select Specific Turbines</h5>
+          <h5 class="modal-title fw-bold">Select {% if energy_type == "solar" %}Solar Assets{% else %}Specific Turbines{% endif %}</h5>
           <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
         </div>
         <div class="modal-body" style="max-height: 400px; overflow-y: auto;">
@@ -436,7 +451,7 @@
           {% endfor %}
         </div>
         <div class="modal-footer">
-          <button type="submit" class="btn btn-primary px-4">Apply WTG Filter</button>
+          <button type="submit" class="btn btn-primary px-4">Apply {% if energy_type == "solar" %}Asset{% else %}WTG{% endif %} Filter</button>
         </div>
       </form>
     </div>

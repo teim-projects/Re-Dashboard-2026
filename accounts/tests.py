@@ -1,17 +1,33 @@
+import os
+import tempfile
 from django.test import SimpleTestCase
 import pandas as pd
+from openpyxl import Workbook
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from accounts.breakdown_mapping import canonicalize_breakdown_dataframe
+from accounts.breakdown_mapping import (
+    _solar_sub_asset_from_remarks,
+    canonicalize_breakdown_dataframe,
+    extract_solar_banner_location,
+    fill_solar_unnamed_headers,
+    has_required_breakdown_sources,
+    is_solar_breakdown_only_upload,
+    is_summary_sheet,
+    resolve_solar_breakdown_mappings,
+)
 from accounts.breakdown_event_category import (
     normalize_event_category,
     resolve_event_category,
 )
 from accounts.breakdown_classification import build_catalog_matcher
 from accounts.breakdown_ingestion import (
+    breakdown_record_fingerprint,
     deduplicate_breakdown_dataframe,
     enqueue_breakdown_classification_jobs,
+    ensure_breakdown_deduplication,
+    insert_mapped_breakdown_rows,
+    normalize_breakdown_datetime_columns,
 )
 from accounts.models import BreakdownClassificationJob, Provider
 from accounts.views import (
@@ -21,6 +37,7 @@ from accounts.views import (
     _find_breakdown_source_indexes,
     _has_breakdown_related_content,
     _provider_structure_sheet_type,
+    SOLAR_BREAKDOWN_MAPPING_FIELDS,
     _read_provider_structure_sheet,
     _suggest_breakdown_mapping,
 )
@@ -33,6 +50,379 @@ class MappingRecord:
 
 
 class BreakdownStructureMappingTests(SimpleTestCase):
+    def test_summary_sheets_are_skipped_but_breakdown_sheets_are_not(self):
+        self.assertTrue(is_summary_sheet("Breakdown Summary"))
+        self.assertTrue(is_summary_sheet("Summary - Breakdown"))
+        self.assertFalse(is_summary_sheet("Breakdown"))
+        self.assertFalse(is_summary_sheet("Breakdown Data"))
+
+    def test_time_only_values_are_combined_with_event_date(self):
+        dataframe = pd.DataFrame([
+            {
+                "gen_date": pd.Timestamp("2026-11-25"),
+                "start_time": "17:37:00",
+                "end_time": "6:05 PM",
+            },
+            {
+                "gen_date": pd.Timestamp("2026-11-26"),
+                "start_time": 0.5,
+                "end_time": pd.Timestamp("2026-11-26 13:15:00"),
+            },
+        ])
+
+        normalized = normalize_breakdown_datetime_columns(dataframe)
+
+        self.assertEqual(
+            normalized.loc[0, "start_time"],
+            pd.Timestamp("2026-11-25 17:37:00").to_pydatetime(),
+        )
+        self.assertEqual(
+            normalized.loc[0, "end_time"],
+            pd.Timestamp("2026-11-25 18:05:00").to_pydatetime(),
+        )
+        self.assertEqual(
+            normalized.loc[1, "start_time"],
+            pd.Timestamp("2026-11-26 12:00:00").to_pydatetime(),
+        )
+        self.assertEqual(
+            normalized.loc[1, "end_time"],
+            pd.Timestamp("2026-11-26 13:15:00").to_pydatetime(),
+        )
+
+    def test_invisible_excel_formatting_in_time_value_is_ignored(self):
+        dataframe = pd.DataFrame([{
+            "gen_date": pd.Timestamp("2026-11-25"),
+            "start_time": "\u200e17:37:00\u200e",
+        }])
+
+        normalized = normalize_breakdown_datetime_columns(dataframe)
+
+        self.assertEqual(
+            normalized.loc[0, "start_time"],
+            pd.Timestamp("2026-11-25 17:37:00").to_pydatetime(),
+        )
+
+    def test_excel_timedelta_time_is_combined_with_event_date(self):
+        dataframe = pd.DataFrame([{
+            "gen_date": pd.Timestamp("2026-11-25"),
+            "start_time": pd.Timedelta(seconds=63420),
+        }])
+
+        normalized = normalize_breakdown_datetime_columns(dataframe)
+
+        self.assertEqual(
+            normalized.loc[0, "start_time"],
+            pd.Timestamp("2026-11-25 17:37:00").to_pydatetime(),
+        )
+
+    def test_standard_time_parses_even_when_pattern_does_not_match(self):
+        dataframe = pd.DataFrame([{
+            "gen_date": pd.Timestamp("2026-11-25"),
+            "start_time": "17:37:00",
+        }])
+
+        with patch("accounts.breakdown_ingestion.TIME_ONLY_PATTERN") as pattern:
+            pattern.fullmatch.return_value = None
+            normalized = normalize_breakdown_datetime_columns(dataframe)
+
+        self.assertEqual(
+            normalized.loc[0, "start_time"],
+            pd.Timestamp("2026-11-25 17:37:00").to_pydatetime(),
+        )
+
+    def test_time_only_value_requires_a_valid_event_date(self):
+        dataframe = pd.DataFrame([{
+            "gen_date": None,
+            "start_time": "17:37:00",
+        }])
+
+        with self.assertRaisesRegex(ValueError, "event date is missing or invalid"):
+            normalize_breakdown_datetime_columns(dataframe)
+
+    def test_dgr_sheet_routes_from_configured_breakdown_source_columns(self):
+        mappings = [
+            MappingRecord("event_date", "gen_date"),
+            MappingRecord("wtg_number", "loc_no"),
+            MappingRecord("fault_description", "breakdown_remarks"),
+        ]
+
+        self.assertTrue(
+            has_required_breakdown_sources(
+                ["event_date", "wtg_number", "fault_description", "energy_kwh"],
+                mappings,
+            )
+        )
+        self.assertFalse(
+            has_required_breakdown_sources(
+                ["event_date", "wtg_number", "energy_kwh"],
+                mappings,
+            )
+        )
+
+    def test_solar_breakdown_routes_without_a_mapped_asset_column(self):
+        mappings = [
+            MappingRecord("event_date", "gen_date"),
+            MappingRecord("remarks", "breakdown_remarks"),
+            MappingRecord("gf", "event_category_gf"),
+        ]
+
+        self.assertTrue(
+            has_required_breakdown_sources(
+                ["event_date", "remarks", "gf"],
+                mappings,
+            )
+        )
+        self.assertFalse(
+            has_required_breakdown_sources(
+                ["event_date", "remarks"],
+                mappings,
+            )
+        )
+
+    def test_solar_upload_resolves_saved_mappings_to_standard_dgr_headers(self):
+        configured_mappings = [
+            MappingRecord("old_date_header", "gen_date"),
+            MappingRecord("old_remarks_header", "breakdown_remarks"),
+            MappingRecord("old_fm_header", "event_category_fm"),
+        ]
+        columns = [
+            "date",
+            "gf",
+            "fm",
+            "u",
+            "s",
+            "breakdown_remarks",
+        ]
+
+        resolved_mappings = resolve_solar_breakdown_mappings(
+            columns,
+            configured_mappings,
+        )
+
+        self.assertTrue(has_required_breakdown_sources(columns, resolved_mappings))
+        self.assertEqual(
+            {mapping.source_header: mapping.canonical_header for mapping in resolved_mappings},
+            {
+                "date": "gen_date",
+                "breakdown_remarks": "breakdown_remarks",
+                "fm": "event_category_fm",
+                "gf": "event_category_gf",
+                "u": "event_category_u",
+                "s": "event_category_s",
+            },
+        )
+
+    def test_solar_upload_infers_breakdown_mappings_when_saved_mappings_are_missing(self):
+        columns = ["date", "gf", "breakdown_remarks"]
+
+        resolved_mappings = resolve_solar_breakdown_mappings(columns, [])
+
+        self.assertTrue(has_required_breakdown_sources(columns, resolved_mappings))
+        self.assertTrue(
+            is_solar_breakdown_only_upload(
+                "user_provider_solar",
+                True,
+                columns,
+            )
+        )
+
+    def test_solar_upload_matches_punctuated_category_headers(self):
+        columns = ["dgr_date", "f_m", "g_f", "breakdown_remark"]
+
+        resolved_mappings = resolve_solar_breakdown_mappings(columns, [])
+
+        self.assertTrue(has_required_breakdown_sources(columns, resolved_mappings))
+        self.assertEqual(
+            {mapping.source_header: mapping.canonical_header for mapping in resolved_mappings},
+            {
+                "dgr_date": "gen_date",
+                "f_m": "event_category_fm",
+                "g_f": "event_category_gf",
+                "breakdown_remark": "breakdown_remarks",
+            },
+        )
+
+    def test_solar_compound_remarks_split_and_allocate_durations(self):
+        dataframe = pd.DataFrame([{
+            "date": "2024-05-06",
+            "breakdown_details": (
+                "1) Z-17 Inverter-01 IGBT failure from 09:00 Hrs to 13:00 Hrs "
+                "2) Feeder-04 tripped from 13:00 Hrs to 17:00 Hrs"
+            ),
+            "fm": 3.25,
+        }])
+        mappings = [
+            MappingRecord("date", "gen_date"),
+            MappingRecord("breakdown_details", "breakdown_remarks"),
+            MappingRecord("fm", "event_category_fm"),
+        ]
+
+        rows, _ = canonicalize_breakdown_dataframe(
+            dataframe,
+            mappings,
+            solar_banner_location="Z 17",
+        )
+
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(
+            rows["sub_asset_id"].tolist(),
+            ["Z-17_INV-01", "Z-17_FDR-04"],
+        )
+        self.assertEqual(
+            rows["capacity_weighted_hrs"].tolist(),
+            [1.625, 1.625],
+        )
+        self.assertEqual(
+            rows["actual_equipment_hrs"].tolist(),
+            [4.0, 4.0],
+        )
+
+    def test_solar_compound_durations_split_equally_without_fault_times(self):
+        dataframe = pd.DataFrame([{
+            "date": "2024-05-06",
+            "remarks": "1) Inverter-01 IGBT failure 2) Fedeer 2,3&4 tripped",
+            "u": 3,
+        }])
+        mappings = [
+            MappingRecord("date", "gen_date"),
+            MappingRecord("remarks", "breakdown_remarks"),
+            MappingRecord("u", "event_category_u"),
+        ]
+
+        rows, _ = canonicalize_breakdown_dataframe(
+            dataframe,
+            mappings,
+            solar_banner_location="Z 17",
+        )
+
+        self.assertEqual(
+            rows["sub_asset_id"].tolist(),
+            ["Z-17_INV-01", "Z-17_FDR-2-3-4"],
+        )
+        self.assertEqual(rows["capacity_weighted_hrs"].tolist(), [1.5, 1.5])
+        self.assertEqual(rows["actual_equipment_hrs"].tolist(), [1.5, 1.5])
+
+    def test_solar_unnamed_header_uses_label_from_previous_header_row(self):
+        dataframe = pd.DataFrame(
+            [["2024-05-06", "value"]],
+            columns=["date", "Unnamed: 19"],
+        )
+
+        updated = fill_solar_unnamed_headers(
+            dataframe,
+            pd.Series(["", "Breakdown details"]),
+        )
+
+        self.assertEqual(
+            list(updated.columns),
+            ["date", "Breakdown details"],
+        )
+
+    def test_solar_excel_reader_restores_previous_row_breakdown_header(self):
+        from core.views import read_excel_multi
+
+        from customer_dashboard.views import (
+            read_excel_multi as read_customer_excel_multi,
+        )
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            file_path = os.path.join(temp_dir, "solar.xlsx")
+            workbook = Workbook()
+            worksheet = workbook.active
+            worksheet.title = "Daily"
+            worksheet.cell(row=3, column=20, value="Breakdown details")
+            worksheet.cell(row=4, column=1, value="Date")
+            worksheet.cell(row=4, column=12, value="GF")
+            worksheet.cell(row=4, column=13, value="FM")
+            worksheet.cell(row=4, column=14, value="S")
+            worksheet.cell(row=4, column=15, value="U")
+            worksheet.cell(row=5, column=1, value="2024-05-06")
+            worksheet.cell(row=5, column=20, value="Feeder_04 tripped")
+            workbook.save(file_path)
+
+            for reader in (read_excel_multi, read_customer_excel_multi):
+                sheets = reader(
+                    file_path,
+                    ".xlsx",
+                    solar_sheet=True,
+                )
+                self.assertIn("Breakdown details", sheets["Daily"].columns)
+                self.assertEqual(
+                    sheets["Daily"].loc[0, "Breakdown details"],
+                    "Feeder_04 tripped",
+                )
+
+    def test_solar_dgr_only_upload_skips_generation_table_validation(self):
+        source_columns = ["date", "remarks", "gf", "fm", "u", "s"]
+        self.assertTrue(
+            is_solar_breakdown_only_upload(
+                "user_provider_solar",
+                True,
+                source_columns,
+            )
+        )
+        self.assertFalse(
+            is_solar_breakdown_only_upload(
+                "user_provider_solar",
+                True,
+                ["date", "site", "location", *source_columns],
+            )
+        )
+        self.assertFalse(
+            is_solar_breakdown_only_upload(
+                "user_provider_solar",
+                False,
+                source_columns,
+            )
+        )
+        self.assertFalse(
+            is_solar_breakdown_only_upload(
+                "user_provider_wind",
+                True,
+                source_columns,
+            )
+        )
+
+    def test_mapped_dgr_rows_are_canonicalized_and_get_upload_metadata(self):
+        dataframe = pd.DataFrame([{
+            "event_date": pd.Timestamp("2026-11-16"),
+            "wtg_number": "WTG-1",
+            "fault_description": "Gearbox issue",
+        }])
+        mappings = [
+            MappingRecord("event_date", "gen_date"),
+            MappingRecord("wtg_number", "loc_no"),
+            MappingRecord("fault_description", "breakdown_remarks"),
+        ]
+
+        with patch(
+            "accounts.breakdown_ingestion.insert_canonical_breakdown_rows",
+            return_value=(1, 0),
+        ) as insert_rows:
+            result = insert_mapped_breakdown_rows(
+                "test_user_provider_wind_breakdowndata",
+                dataframe,
+                mappings,
+                {
+                    "provider": "provider",
+                    "energy_type": "wind",
+                    "uploaded_by": "test_user",
+                },
+            )
+
+        self.assertEqual(result, (1, 0))
+        inserted_table, canonical_rows = insert_rows.call_args.args
+        self.assertEqual(inserted_table, "test_user_provider_wind_breakdowndata")
+        self.assertEqual(
+            canonical_rows.loc[0, "gen_date"],
+            dataframe.loc[0, "event_date"],
+        )
+        self.assertEqual(canonical_rows.loc[0, "loc_no"], "WTG-1")
+        self.assertEqual(canonical_rows.loc[0, "breakdown_remarks"], "Gearbox issue")
+        self.assertEqual(canonical_rows.loc[0, "provider"], "provider")
+        self.assertEqual(canonical_rows.loc[0, "uploaded_by"], "test_user")
+        self.assertNotIn("energy_type", canonical_rows.columns)
+
     def test_structure_reader_skips_title_and_blank_rows_before_headers(self):
         dataframe = pd.DataFrame([
             ["Provider generation structure", None, None],
@@ -229,6 +619,7 @@ class BreakdownStructureMappingTests(SimpleTestCase):
             }],
         }
 
+        database_connection = MagicMock()
         with (
             patch(
                 "accounts.views.Provider.objects.get_or_create",
@@ -240,7 +631,7 @@ class BreakdownStructureMappingTests(SimpleTestCase):
             ),
             patch("accounts.views.ProviderColumnMapping.objects.filter"),
             patch("accounts.views.ProviderColumnMapping.objects.bulk_create"),
-            patch("accounts.views.connection"),
+            patch("accounts.views.connection", database_connection),
         ):
             tables = _create_provider_structure_tables(pending)
 
@@ -251,6 +642,23 @@ class BreakdownStructureMappingTests(SimpleTestCase):
                 "test_user_senvion_wind_breakdowndata",
             ],
         )
+        executed_sql = [
+            call.args[0]
+            for call in database_connection.cursor.return_value
+            .__enter__.return_value.execute.call_args_list
+        ]
+        create_statements = [
+            sql for sql in executed_sql
+            if sql.lstrip().startswith("CREATE TABLE")
+        ]
+        breakdown_create_sql = next(
+            sql for sql in create_statements if "_breakdowndata" in sql
+        )
+        generation_create_sql = next(
+            sql for sql in create_statements if "_breakdowndata" not in sql
+        )
+        self.assertNotIn("`energy_type`", breakdown_create_sql)
+        self.assertIn("`energy_type`", generation_create_sql)
 
     def test_provider_structure_returns_each_created_table_once(self):
         pending = {
@@ -340,6 +748,123 @@ class BreakdownStructureMappingTests(SimpleTestCase):
             ["SCHEDULED", "EXTERNAL_FORCE_MAJEURE"],
         )
 
+    def test_solar_category_duration_columns_expand_to_breakdown_rows(self):
+        dataframe = pd.DataFrame({
+            "event_date": ["2026-01-01", "2026-01-02", "2026-01-03"],
+            "wtg": ["WTG-1", "WTG-2", "WTG-3"],
+            "remarks": ["INV-04 Fault", "FDR-04 issue", "No outage"],
+            "fm_hours": [1, 0, 0],
+            "gf_hours": [1, 0, 0],
+            "u_hours": [12, "11:30:00", 0],
+            "s_hours": ["00:30:00", 0, 0],
+        })
+        mappings = [
+            MappingRecord("event_date", "gen_date"),
+            MappingRecord("remarks", "breakdown_remarks"),
+            MappingRecord("fm_hours", "event_category_fm"),
+            MappingRecord("gf_hours", "event_category_gf"),
+            MappingRecord("u_hours", "event_category_u"),
+            MappingRecord("s_hours", "event_category_s"),
+        ]
+
+        result, _ = canonicalize_breakdown_dataframe(
+            dataframe,
+            mappings,
+            solar_banner_location="Z 17",
+        )
+
+        self.assertEqual(
+            list(zip(
+                result["event_category_source"],
+                result["event_category"],
+                result["duration_hrs"],
+            )),
+            [
+                ("FM", "EXTERNAL_FORCE_MAJEURE", 1.0),
+                ("GF", "EXTERNAL_FORCE_MAJEURE", 1.0),
+                ("U", "FORCED_MAJOR", 12.0),
+                ("S", "SCHEDULED", 0.5),
+                ("U", "UNSCHEDULED", 11.5),
+            ],
+        )
+        deduplicated, duplicate_count = deduplicate_breakdown_dataframe(result)
+        self.assertEqual(len(deduplicated), 5)
+        self.assertEqual(duplicate_count, 0)
+        self.assertEqual(
+            result["loc_no"].tolist(),
+            [
+                "Z-17_INV-04",
+                "Z-17_INV-04",
+                "Z-17_INV-04",
+                "Z-17_INV-04",
+                "Z-17_FDR-04",
+            ],
+        )
+
+    def test_solar_location_uses_banner_then_filename_fallback(self):
+        self.assertEqual(
+            extract_solar_banner_location([
+                ("DGR Report", None),
+                ("Location No :", "Z 17"),
+            ]),
+            "Z-17",
+        )
+
+        dataframe = pd.DataFrame({
+            "date": ["2026-01-01"],
+            "remarks": ["FDR-04 outage"],
+            "gf": [1],
+        })
+        mappings = [
+            MappingRecord("date", "gen_date"),
+            MappingRecord("remarks", "breakdown_remarks"),
+            MappingRecord("gf", "event_category_gf"),
+        ]
+        result, _ = canonicalize_breakdown_dataframe(
+            dataframe,
+            mappings,
+            source_filename="DGR_Z17.xlsx",
+        )
+        self.assertEqual(result.loc[0, "loc_no"], "Z-17_FDR-04")
+        self.assertEqual(
+            _solar_sub_asset_from_remarks("Fedeer 2,3&4 tripped"),
+            "FDR-2-3-4",
+        )
+
+    def test_solar_location_falls_back_to_provider_site_name(self):
+        dataframe = pd.DataFrame({
+            "date": ["2026-01-01"],
+            "site_name": ["North Block"],
+            "remarks": ["INV-04 outage"],
+            "gf": [1],
+        })
+        mappings = [
+            MappingRecord("date", "gen_date"),
+            MappingRecord("remarks", "breakdown_remarks"),
+            MappingRecord("gf", "event_category_gf"),
+        ]
+
+        result, _ = canonicalize_breakdown_dataframe(dataframe, mappings)
+
+        self.assertEqual(result.loc[0, "loc_no"], "NORTH-BLOCK_INV-04")
+
+    def test_solar_category_mapping_rejects_invalid_duration_values(self):
+        dataframe = pd.DataFrame({
+            "event_date": ["2026-01-01"],
+            "wtg": ["WTG-1"],
+            "remarks": ["Outage"],
+            "fm_hours": ["unknown"],
+        })
+        mappings = [
+            MappingRecord("event_date", "gen_date"),
+            MappingRecord("wtg", "loc_no"),
+            MappingRecord("remarks", "breakdown_remarks"),
+            MappingRecord("fm_hours", "event_category_fm"),
+        ]
+
+        with self.assertRaisesRegex(ValueError, "Invalid duration"):
+            canonicalize_breakdown_dataframe(dataframe, mappings)
+
     def test_enqueue_is_idempotent_for_reused_record_ids(self):
         manager = BreakdownClassificationJob.objects
         with (
@@ -361,6 +886,60 @@ class BreakdownStructureMappingTests(SimpleTestCase):
             BreakdownClassificationJob.Status.PENDING,
         )
 
+    def test_existing_unique_fingerprint_index_is_not_created_again(self):
+        cursor = MagicMock()
+        cursor.__enter__.return_value = cursor
+        columns = [
+            "id",
+            "provider_id",
+            "site",
+            "gen_date",
+            "loc_no",
+            "breakdown_remarks",
+            "start_time",
+            "end_time",
+            "duration_hrs",
+            "event_category",
+            "record_fingerprint",
+            "state",
+            "rds_code",
+            "system_name",
+            "standard_component",
+            "classification_status",
+            "classification_confidence",
+            "classification_processed_at",
+        ]
+        cursor.fetchall.side_effect = [
+            [(column,) for column in columns],
+            [("breakdown_remarks", "text", "utf8_general_ci")],
+            [(
+                "provider_breakdowndata",
+                0,
+                "uq_record_fingerprint",
+                1,
+                "record_fingerprint",
+            )],
+        ]
+
+        with patch(
+            "accounts.breakdown_ingestion.connection"
+        ) as database:
+            database.cursor.return_value = cursor
+            ensure_breakdown_deduplication("provider_breakdowndata")
+
+        self.assertEqual(
+            [call.args[0] for call in cursor.execute.call_args_list],
+            [
+                "SHOW COLUMNS FROM `provider_breakdowndata`",
+                "ALTER TABLE `provider_breakdowndata` ADD COLUMN "
+                "`event_category_source` VARCHAR(8) NULL",
+                "SHOW FULL COLUMNS FROM `provider_breakdowndata`",
+                "ALTER TABLE `provider_breakdowndata` CONVERT TO CHARACTER SET "
+                "utf8mb4 COLLATE utf8mb4_unicode_ci",
+                "SHOW INDEX FROM `provider_breakdowndata`",
+            ],
+        )
+
     def test_provider_headers_are_normalized_and_suggested(self):
         headers = [
             _clean_structure_header(name)
@@ -379,6 +958,33 @@ class BreakdownStructureMappingTests(SimpleTestCase):
                 "state_name": "state",
                 "breakdown_remarks": "breakdown_remarks",
             },
+        )
+
+    def test_solar_category_headers_are_suggested_individually(self):
+        self.assertEqual(
+            _suggest_breakdown_mapping(
+                ["fm_hours", "gf", "u_hrs", "scheduled"],
+                energy_type_name="solar",
+            ),
+            {
+                "fm_hours": "event_category_fm",
+                "gf": "event_category_gf",
+                "u_hrs": "event_category_u",
+                "scheduled": "event_category_s",
+            },
+        )
+
+    def test_solar_mapping_targets_are_limited_to_the_six_source_fields(self):
+        self.assertEqual(
+            [field["name"] for field in SOLAR_BREAKDOWN_MAPPING_FIELDS],
+            [
+                "gen_date",
+                "event_category_gf",
+                "event_category_fm",
+                "event_category_u",
+                "event_category_s",
+                "breakdown_remarks",
+            ],
         )
 
     def test_state_value_is_canonicalized_for_recurrence_grouping(self):
@@ -458,9 +1064,27 @@ class BreakdownStructureMappingTests(SimpleTestCase):
         ])
 
         unique_rows, duplicate_count = deduplicate_breakdown_dataframe(dataframe)
-
         self.assertEqual(len(unique_rows), 1)
         self.assertEqual(duplicate_count, 1)
+
+    def test_missing_category_source_keeps_legacy_fingerprint(self):
+        record = {
+            "provider_id": 1,
+            "site": "Wind Farm A",
+            "gen_date": pd.Timestamp("2026-10-01"),
+            "loc_no": "WTG-1",
+            "breakdown_remarks": "Gearbox oil leak",
+            "duration_hrs": 1,
+            "event_category": "SCHEDULED",
+        }
+
+        self.assertEqual(
+            breakdown_record_fingerprint(record),
+            breakdown_record_fingerprint({
+                **record,
+                "event_category_source": None,
+            }),
+        )
 
     def test_classifier_selects_matching_rds_catalog_entry(self):
         catalog = [
@@ -483,6 +1107,42 @@ class BreakdownStructureMappingTests(SimpleTestCase):
 
         self.assertEqual(entry.rds_code, "MDK30")
         self.assertGreater(confidence, 0.25)
+
+    def test_solar_classifier_uses_energy_scoped_rules(self):
+        catalog = [
+            SimpleNamespace(
+                rds_code="MSA10",
+                system_code="MSA",
+                system_name="Inverter System (MSA)",
+                subsystem_name="Inverter System",
+                standard_component="Central Inverter Unit",
+                description="Power swing and inverter trip",
+                canonical_keywords="power swing, inverter tripped",
+            ),
+            SimpleNamespace(
+                rds_code="MSA11",
+                system_code="MSA",
+                system_name="Inverter System (MSA)",
+                subsystem_name="Inverter System",
+                standard_component="IGBT Stack & Gate Driver Board",
+                description="IGBT, gate drive, driver board, SMPS card",
+                canonical_keywords="igbt, gate drive, driver board, smps card",
+            ),
+            SimpleNamespace(
+                rds_code="MXA10",
+                system_code="MXA",
+                system_name="Grid & Evacuation (MXA)",
+                subsystem_name="Grid & Evacuation",
+                standard_component="33kV/132kV Feeder & Grid Line",
+                description="Feeder, grid fluctuation, earth fault",
+                canonical_keywords="feeder, grid fluctuation, earth fault",
+            ),
+        ]
+        match = build_catalog_matcher(catalog, energy_type="solar")
+
+        self.assertEqual(match("Inverter-04 IGBT stack failure")[0].rds_code, "MSA11")
+        self.assertEqual(match("Inverter tripped due to power swing")[0].rds_code, "MSA10")
+        self.assertEqual(match("Feeder-04 earth fault")[0].rds_code, "MXA10")
 
     def test_classifier_uses_catalog_keywords_as_high_precision_rules(self):
         catalog = [

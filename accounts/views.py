@@ -310,7 +310,13 @@ from django.db import connection
 from django.contrib.auth.models import User
 
 from accounts.models import Provider, EnergyType, UserProvider, ProviderColumnMapping
-from accounts.breakdown_mapping import MULTI_SOURCE_BREAKDOWN_FIELDS, REQUIRED_BREAKDOWN_FIELDS
+from accounts.breakdown_mapping import (
+    MULTI_SOURCE_BREAKDOWN_FIELDS,
+    SOLAR_BREAKDOWN_HEADER_ALIASES,
+    SOLAR_EVENT_CATEGORY_FIELDS,
+    is_summary_sheet,
+    required_breakdown_fields,
+)
 
 
 # --- helper: convert old .xls to .xlsx ---
@@ -341,11 +347,29 @@ BREAKDOWN_CANONICAL_FIELDS = [
     {"name": "state", "label": "State", "sql": "VARCHAR(100) NULL"},
     {"name": "gen_date", "label": "Event date", "sql": "DATE NULL"},
     {"name": "loc_no", "label": "Machine / asset ID", "sql": "VARCHAR(100) NULL"},
+    {"name": "parent_site", "label": "Parent site / location", "sql": "VARCHAR(100) NULL", "system": True},
+    {"name": "sub_asset_id", "label": "Sub-asset ID", "sql": "VARCHAR(150) NULL", "system": True},
     {"name": "breakdown_remarks", "label": "Breakdown remarks", "sql": "TEXT NULL"},
     {"name": "start_time", "label": "Start time", "sql": "DATETIME NULL"},
     {"name": "end_time", "label": "End time", "sql": "DATETIME NULL"},
     {"name": "duration_hrs", "label": "Duration (hours)", "sql": "FLOAT DEFAULT 0"},
+    {"name": "capacity_weighted_hrs", "label": "Capacity-weighted hours", "sql": "FLOAT NULL", "system": True},
+    {"name": "actual_equipment_hrs", "label": "Actual equipment hours", "sql": "FLOAT NULL", "system": True},
     {"name": "event_category", "label": "Event category", "sql": "VARCHAR(32) NULL"},
+    {"name": "event_category_source", "label": "Event category source", "sql": "VARCHAR(8) NULL", "internal": True},
+]
+
+SOLAR_BREAKDOWN_CATEGORY_FIELDS = [
+    {"name": canonical, "label": f"{category} duration (hours)"}
+    for canonical, category in SOLAR_EVENT_CATEGORY_FIELDS.items()
+]
+SOLAR_BREAKDOWN_MAPPING_FIELDS = [
+    next(field for field in BREAKDOWN_CANONICAL_FIELDS if field["name"] == "gen_date"),
+    next(field for field in SOLAR_BREAKDOWN_CATEGORY_FIELDS if field["name"] == "event_category_gf"),
+    next(field for field in SOLAR_BREAKDOWN_CATEGORY_FIELDS if field["name"] == "event_category_fm"),
+    next(field for field in SOLAR_BREAKDOWN_CATEGORY_FIELDS if field["name"] == "event_category_u"),
+    next(field for field in SOLAR_BREAKDOWN_CATEGORY_FIELDS if field["name"] == "event_category_s"),
+    next(field for field in BREAKDOWN_CANONICAL_FIELDS if field["name"] == "breakdown_remarks"),
 ]
 
 BREAKDOWN_HEADER_ALIASES = {
@@ -377,7 +401,7 @@ BREAKDOWN_RELATED_TERMS = {
 
 def _provider_structure_sheet_type(sheet_name):
     name_parts = re.findall(r"[a-z0-9]+", str(sheet_name).lower())
-    if "summary" in name_parts:
+    if is_summary_sheet(sheet_name):
         return None
     if BREAKDOWN_RELATED_TERMS.intersection(name_parts):
         return "breakdown"
@@ -437,8 +461,12 @@ def _build_breakdown_mapping_options(
     headers,
     dataframe,
     include_cell_values,
+    energy_type_name="",
 ):
-    suggestions = _suggest_breakdown_mapping(headers)
+    suggestions = _suggest_breakdown_mapping(
+        headers,
+        energy_type_name=energy_type_name,
+    )
     header_options = [
         {
             "name": header,
@@ -553,10 +581,21 @@ def _read_provider_structure(file_path, file_ext):
     }
 
 
-def _suggest_breakdown_mapping(headers):
+def _suggest_breakdown_mapping(headers, energy_type_name=""):
     suggestions = {}
     used_canonical = set()
     for header in headers:
+        if "solar" in energy_type_name.lower():
+            for canonical, category in SOLAR_EVENT_CATEGORY_FIELDS.items():
+                if (
+                    header in SOLAR_BREAKDOWN_HEADER_ALIASES[canonical]
+                    and canonical not in used_canonical
+                ):
+                    suggestions[header] = canonical
+                    used_canonical.add(canonical)
+                    break
+            if header in suggestions:
+                continue
         for field in BREAKDOWN_CANONICAL_FIELDS:
             canonical = field["name"]
             if field.get("system") or field.get("internal") or canonical in used_canonical:
@@ -594,9 +633,13 @@ def _create_provider_structure_tables(pending):
             if is_breakdown:
                 mapping = mappings_by_sheet.get(str(sheet_index), {})
                 selected = list(mapping.items())
-                missing = REQUIRED_BREAKDOWN_FIELDS - {
-                    canonical for _, canonical in selected
-                }
+                selected_fields = {canonical for _, canonical in selected}
+                if (
+                    "solar" in energy_type_name
+                    and not selected_fields & set(SOLAR_EVENT_CATEGORY_FIELDS)
+                ):
+                    raise ValueError("Map at least one solar FM/GF/U/S duration column.")
+                missing = required_breakdown_fields(selected_fields) - selected_fields
                 if missing:
                     raise ValueError(
                         "Map a source column to each required field before continuing: "
@@ -623,23 +666,30 @@ def _create_provider_structure_tables(pending):
 
             column_names = {definition.split("`", 2)[1] for definition in column_defs}
             for metadata_column in ("provider", "energy_type", "uploaded_by"):
+                if is_breakdown and metadata_column == "energy_type":
+                    continue
                 if metadata_column not in column_names:
                     column_defs.append(f"`{metadata_column}` TEXT NULL")
 
+            table_charset = (
+                " DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+                if is_breakdown
+                else ""
+            )
             if "solar" in energy_type_name and not is_breakdown:
                 create_sql = f"""
                     CREATE TABLE IF NOT EXISTS `{table_name}` (
                         `id` INT AUTO_INCREMENT PRIMARY KEY,
                         {", ".join(column_defs)},
                         UNIQUE KEY uniq_record (`date`, `site`, `location`)
-                    )
+                    ){table_charset}
                 """
             else:
                 create_sql = f"""
                     CREATE TABLE IF NOT EXISTS `{table_name}` (
                         `id` INT AUTO_INCREMENT PRIMARY KEY,
                         {", ".join(column_defs)}
-                    )
+                    ){table_charset}
                 """
             with connection.cursor() as cursor:
                 cursor.execute(create_sql)
@@ -763,11 +813,13 @@ def add_provider_with_structure(request):
                                 headers,
                                 dataframe,
                                 include_cell_values=False,
+                                energy_type_name=energy_type_name,
                             ),
                             "cell_mapping_options": _build_breakdown_mapping_options(
                                 headers,
                                 dataframe,
                                 include_cell_values=has_related_content,
+                                energy_type_name=energy_type_name,
                             ),
                         })
                 if not pending_sheets:
@@ -840,10 +892,15 @@ def add_provider_with_structure(request):
                 "users": staff_users,
                 "breakdown_wizard": True,
                 "breakdown_sheets": breakdown_sheets,
-                "canonical_fields": [
-                    field for field in BREAKDOWN_CANONICAL_FIELDS
-                    if not field.get("system") and not field.get("internal")
-                ],
+                "solar_category_mapping": "solar" in energy_type_name,
+                "canonical_fields": (
+                    SOLAR_BREAKDOWN_MAPPING_FIELDS
+                    if "solar" in energy_type_name
+                    else [
+                        field for field in BREAKDOWN_CANONICAL_FIELDS
+                        if not field.get("system") and not field.get("internal")
+                    ]
+                ),
                 "multi_source_fields": sorted(MULTI_SOURCE_BREAKDOWN_FIELDS),
                 "provider_name": provider_name.replace("_", " ").title(),
                 "energy_type_name": energy_type.name,
@@ -866,6 +923,17 @@ def add_provider_with_structure(request):
                         continue
                     mapping = {}
                     used_canonical = set()
+                    solar_energy = "solar" in pending["energy_type_name"]
+                    if solar_energy:
+                        allowed_mapping_fields = {
+                            field["name"] for field in SOLAR_BREAKDOWN_MAPPING_FIELDS
+                        }
+                    else:
+                        allowed_mapping_fields = {
+                            field["name"]
+                            for field in BREAKDOWN_CANONICAL_FIELDS
+                            if not field.get("system") and not field.get("internal")
+                        }
                     mapping_options = sheet.get("mapping_options") or [
                         {
                             "index": index,
@@ -889,6 +957,8 @@ def add_provider_with_structure(request):
                             ),
                             None,
                         )
+                        if canonical in allowed_mapping_fields:
+                            canonical_field = canonical_field or {"name": canonical}
                         if not canonical_field:
                             raise ValueError(f"Invalid canonical field selected for '{source_header}'.")
                         if source_header in mapping:
@@ -908,7 +978,12 @@ def add_provider_with_structure(request):
                             )
                         mapping[source_header] = canonical
                         used_canonical.add(canonical)
-                    required_fields = REQUIRED_BREAKDOWN_FIELDS
+                    if (
+                        solar_energy
+                        and not used_canonical & set(SOLAR_EVENT_CATEGORY_FIELDS)
+                    ):
+                        raise ValueError("Map at least one solar FM/GF/U/S duration column.")
+                    required_fields = required_breakdown_fields(mapping.values())
                     missing_fields = required_fields - used_canonical
                     if missing_fields:
                         raise ValueError(
@@ -1015,6 +1090,8 @@ def add_provider_with_structure(request):
                 # Build column defs
                 column_defs = []
                 for col in df.columns:
+                    if sheet_type == "breakdown" and col == "energy_type":
+                        continue
                     if is_solar and col == "date":
                         column_defs.append("`date` DATE NOT NULL")
                     elif is_solar and col in ["site", "location"]:
@@ -1022,11 +1099,10 @@ def add_provider_with_structure(request):
                     else:
                         column_defs.append(f"`{col}` TEXT")
 
-                column_defs += [
-                    "`provider` TEXT",
-                    "`energy_type` TEXT",
-                    "`uploaded_by` TEXT"
-                ]
+                column_defs.append("`provider` TEXT")
+                if sheet_type != "breakdown":
+                    column_defs.append("`energy_type` TEXT")
+                column_defs.append("`uploaded_by` TEXT")
 
                 if is_solar:
                     create_sql = f"""

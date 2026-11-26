@@ -44,8 +44,22 @@ from django.db import connection
 from django.contrib.auth.models import User
 from django.utils.timezone import now
 from accounts.models import Provider, EnergyType, ProviderColumnMapping
-from accounts.breakdown_mapping import canonicalize_breakdown_dataframe
-from accounts.breakdown_ingestion import insert_canonical_breakdown_rows
+from accounts.breakdown_mapping import (
+    SOLAR_EVENT_CATEGORY_FIELDS,
+    canonicalize_breakdown_dataframe,
+    extract_solar_banner_location,
+    fill_solar_unnamed_headers,
+    has_solar_main_columns,
+    has_required_breakdown_sources,
+    is_solar_breakdown_only_upload,
+    is_summary_sheet,
+    required_breakdown_fields,
+    resolve_solar_breakdown_mappings,
+)
+from accounts.breakdown_ingestion import (
+    insert_canonical_breakdown_rows,
+    insert_mapped_breakdown_rows,
+)
 from .models import UploadMetadata
 
 
@@ -211,13 +225,21 @@ def detect_header_row(df):
     return 0
 
 
-def read_excel_multi(file_path, ext):
+def read_excel_multi(file_path, ext, solar_sheet=False):
     """Read multi-sheet Excel, CSV, or HTML-based XLS and skip meta header rows."""
     def find_data_start(df):
-        """Return the index where data header starts (e.g. contains DATE/WEC)."""
+        """Return the row index where the data header starts."""
         for i, row in df.iterrows():
-            joined = " ".join(str(x).lower() for x in row if pd.notna(x))
-            if "date" in joined and "wec" in joined:
+            tokens = {
+                token
+                for value in row
+                if pd.notna(value)
+                for token in re.findall(r"[a-z0-9]+", str(value).lower())
+            }
+            if "date" in tokens and tokens.intersection({
+                "wec", "wtg", "gf", "fm", "breakdown", "remark", "remarks",
+                "asset", "machine",
+            }):
                 return i
         return 0
 
@@ -225,6 +247,11 @@ def read_excel_multi(file_path, ext):
         df_preview = pd.read_csv(file_path, header=None)
         start_row = find_data_start(df_preview)
         df = pd.read_csv(file_path, header=start_row)
+        if solar_sheet and start_row > 0:
+            df = fill_solar_unnamed_headers(df, df_preview.iloc[start_row - 1])
+        df.attrs["solar_banner_location"] = extract_solar_banner_location(
+            df_preview.iloc[:start_row].itertuples(index=False, name=None)
+        )
         return {"main": df}
 
     # --- Detect HTML disguised as .xls ---
@@ -234,7 +261,22 @@ def read_excel_multi(file_path, ext):
             df_all = pd.read_html(file_path)[0]
             start_row = find_data_start(df_all)
             df = df_all.iloc[start_row:].reset_index(drop=True)
-            df.columns = [clean_col(c) for c in df.iloc[0]]
+            raw_headers = list(df.iloc[0])
+            previous_header_row = (
+                df_all.iloc[start_row - 1]
+                if solar_sheet and start_row > 0
+                else None
+            )
+            header_frame = pd.DataFrame(columns=raw_headers)
+            if solar_sheet:
+                header_frame = fill_solar_unnamed_headers(
+                    header_frame,
+                    previous_header_row,
+                )
+            df.attrs["solar_banner_location"] = extract_solar_banner_location(
+                df_all.iloc[:start_row].itertuples(index=False, name=None)
+            )
+            df.columns = [clean_col(c) for c in header_frame.columns]
             df = df[1:]  # drop header row from data
             return {"main": df}
 
@@ -249,12 +291,23 @@ def read_excel_multi(file_path, ext):
     cleaned_sheets = {}
     for sheet_name, df in sheets.items():
         start_row = find_data_start(df)
+        banner_location = extract_solar_banner_location(
+            df.iloc[:start_row].itertuples(index=False, name=None)
+        )
+        previous_header_row = (
+            df.iloc[start_row - 1]
+            if solar_sheet and start_row > 0
+            else None
+        )
         df = pd.read_excel(
             file_path,
             sheet_name=sheet_name,
             engine="openpyxl" if ext != ".xls" else "xlrd",
             header=start_row,
         )
+        if solar_sheet:
+            df = fill_solar_unnamed_headers(df, previous_header_row)
+        df.attrs["solar_banner_location"] = banner_location
         cleaned_sheets[sheet_name] = df
     return cleaned_sheets
 
@@ -325,21 +378,65 @@ def upload_files(request):
         fs = FileSystemStorage()
         filename = fs.save(data_file.name, data_file)
         file_path = fs.path(filename)
+        source_filename = data_file.name
 
         try:
             ext = os.path.splitext(filename)[1].lower()
-            sheets = read_excel_multi(file_path, ext)
+            sheets = read_excel_multi(
+                file_path,
+                ext,
+                solar_sheet="solar" in table_name.lower(),
+            )
             uploaded_sheets = []
 
             for sheet_name, df in sheets.items():
+                if is_summary_sheet(sheet_name):
+                    continue
                 if df.empty:
                     continue
 
+                solar_banner_location = df.attrs.get("solar_banner_location")
                 df.columns = [clean_col(c) for c in df.columns]
+
+                breakdown_table = (
+                    table_name
+                    if table_name.lower().endswith("_breakdowndata")
+                    else f"{table_name}_breakdowndata"
+                )
+                breakdown_mappings = []
+                if breakdown_table in db_tables:
+                    breakdown_mappings = list(
+                        ProviderColumnMapping.objects.filter(
+                            table_name=breakdown_table
+                        ).order_by("id")
+                    )
+                configured_breakdown_mappings = breakdown_mappings
+                breakdown_mapping_owner = (
+                    configured_breakdown_mappings[0]
+                    if configured_breakdown_mappings
+                    else None
+                )
+                if "solar" in table_name.lower():
+                    breakdown_mappings = resolve_solar_breakdown_mappings(
+                        df.columns,
+                        configured_breakdown_mappings,
+                    )
+                is_mapped_breakdown_sheet = has_required_breakdown_sources(
+                    df.columns,
+                    breakdown_mappings,
+                )
+                solar_category_sources = {
+                    mapping.source_header
+                    for mapping in breakdown_mappings
+                    if is_mapped_breakdown_sheet
+                    and mapping.canonical_header in SOLAR_EVENT_CATEGORY_FIELDS
+                }
 
                 # ----------------- NORMALIZATION -----------------
                 for col in df.columns:
                     col_l = col.lower().strip()
+                    if col in solar_category_sources:
+                        continue
 
                     if (
                         (("start" in col_l or "end" in col_l) and "time" in col_l)
@@ -373,9 +470,26 @@ def upload_files(request):
 
                 # -------- TABLE ROUTING --------
                 sheet_lower = sheet_name.lower()
+                solar_breakdown_only_sheet = is_solar_breakdown_only_upload(
+                    table_name,
+                    is_mapped_breakdown_sheet,
+                    df.columns,
+                )
+                is_mapped_dgr_source = (
+                    is_mapped_breakdown_sheet
+                    and (
+                        (
+                            "breakdown" not in sheet_lower
+                            and "month" not in sheet_lower
+                        )
+                        or solar_breakdown_only_sheet
+                    )
+                    and table_name.lower() != breakdown_table.lower()
+                )
+                source_breakdown_df = df.copy() if is_mapped_dgr_source else None
 
-                if "breakdown" in sheet_lower:
-                    target_table = f"{table_name}_breakdowndata"
+                if "breakdown" in sheet_lower or solar_breakdown_only_sheet:
+                    target_table = breakdown_table
                 elif "month" in sheet_lower or "monthly" in sheet_lower:
                     target_table = f"{table_name}_monthly"
                 else:
@@ -397,19 +511,18 @@ def upload_files(request):
                       "location ": "location",
                       }
                 has_canonical_mapping = False
-                mapping_owner = None
+                mapping_owner = breakdown_mapping_owner if is_mapped_dgr_source else None
                 if "breakdowndata" in target_table.lower():
-                    configured_mappings = list(
-                        ProviderColumnMapping.objects.filter(
-                            table_name=target_table
-                        ).order_by("id")
-                    )
+                    configured_mappings = breakdown_mappings
                     if configured_mappings:
                         has_canonical_mapping = True
-                        mapping_owner = configured_mappings[0]
+                        mapping_owner = breakdown_mapping_owner
                         try:
                             df, _ = canonicalize_breakdown_dataframe(
-                                df, configured_mappings
+                                df,
+                                configured_mappings,
+                                solar_banner_location=solar_banner_location,
+                                source_filename=source_filename,
                             )
                         except ValueError as error:
                             messages.error(
@@ -420,7 +533,11 @@ def upload_files(request):
                     else:
                         df.rename(columns=lambda c: c.lower(), inplace=True)
                 else:
-                    df.rename(columns=lambda c: alias_map.get(c.lower(), c.lower()), inplace=True)
+                    if not is_mapped_dgr_source:
+                        df.rename(
+                            columns=lambda c: alias_map.get(c.lower(), c.lower()),
+                            inplace=True,
+                        )
 
                 # ---------------------------------------------------------------------
                 # ⭐ FIX: SOLAR MERGED COLUMN SPLIT MUST RUN BEFORE VALID COLUMN FILTER
@@ -444,10 +561,22 @@ def upload_files(request):
                             df.drop(columns=[mc], errors="ignore")
 
                 # ---------------- VALID COLUMN FILTER (run AFTER split) ----------------
-                valid_cols = [c for c in df.columns if c in table_columns]
+                is_breakdown_table = target_table.lower().endswith(
+                    "_breakdowndata"
+                )
+                valid_cols = [
+                    column for column in df.columns
+                    if column in table_columns
+                    and not (
+                        is_breakdown_table
+                        and str(column).strip().lower() == "energy_type"
+                    )
+                ]
                 df = df[valid_cols]
                 if has_canonical_mapping:
-                    required_fields = ["gen_date", "loc_no", "breakdown_remarks"]
+                    required_fields = list(
+                        required_breakdown_fields(configured_mappings)
+                    )
                     df = df.dropna(subset=required_fields)
                     if df.empty:
                         messages.error(
@@ -466,7 +595,10 @@ def upload_files(request):
                     df["uploaded_by"] = uploaded_by
                 if "provider" in table_columns:
                     df["provider"] = provider_name
-                if "energy_type" in table_columns:
+                if (
+                    "energy_type" in table_columns
+                    and not is_breakdown_table
+                ):
                     df["energy_type"] = energy_type
                 if mapping_owner and "user_id" in table_columns:
                     df["user_id"] = mapping_owner.user_id
@@ -490,38 +622,89 @@ def upload_files(request):
 
                 # ---------------- UPSERT FOR SOLAR ----------------
                 is_solar = "solar" in table_name.lower()
-
-                final_cols = list(df.columns)
-                columns = ", ".join(f"`{c}`" for c in final_cols)
-                placeholders = ", ".join(["%s"] * len(final_cols))
-
-                if is_solar:
-                    update_cols = [c for c in final_cols if c not in ["date", "site", "location"]]
-                    update_clause = ", ".join([f"`{c}`=VALUES(`{c}`)" for c in update_cols])
-
-                    sql = f"""
-                        INSERT INTO `{target_table}` ({columns})
-                        VALUES ({placeholders})
-                        ON DUPLICATE KEY UPDATE {update_clause};
-                    """
-                else:
-                    sql = f"""
-                        INSERT INTO `{target_table}` ({columns})
-                        VALUES ({placeholders});
-                    """
-
-                values = [tuple(sanitize_value(v) for v in row) for row in df.values]
-
-                with connection.cursor() as cursor:
-                    cursor.executemany(sql, values)
-                    inserted = cursor.rowcount
-
-                if inserted > 0:
-                    UploadMetadata.objects.update_or_create(
-                        table_name=target_table,
-                        defaults={"last_modified": now()},
+                is_solar_breakdown_only = is_solar_breakdown_only_upload(
+                    table_name,
+                    is_mapped_dgr_source,
+                    df.columns,
+                )
+                if (
+                    is_solar
+                    and not is_solar_breakdown_only
+                    and not has_solar_main_columns(df.columns)
+                ):
+                    detected_headers = ", ".join(
+                        f"`{column}`" for column in list(df.columns)[:20]
+                    ) or "(none)"
+                    messages.error(
+                        request,
+                        f"Solar generation sheet '{sheet_name}' requires date, site, "
+                        "and location columns. Detected headers: "
+                        f"{detected_headers}.",
                     )
-                    uploaded_sheets.append(f"{sheet_name} → {inserted} rows")
+                    continue
+
+                if not is_solar_breakdown_only:
+                    final_cols = list(df.columns)
+                    columns = ", ".join(f"`{c}`" for c in final_cols)
+                    placeholders = ", ".join(["%s"] * len(final_cols))
+
+                    if is_solar:
+                        update_cols = [c for c in final_cols if c not in ["date", "site", "location"]]
+                        update_clause = ", ".join([f"`{c}`=VALUES(`{c}`)" for c in update_cols])
+
+                        sql = f"""
+                            INSERT INTO `{target_table}` ({columns})
+                            VALUES ({placeholders})
+                            ON DUPLICATE KEY UPDATE {update_clause};
+                        """
+                    else:
+                        sql = f"""
+                            INSERT INTO `{target_table}` ({columns})
+                            VALUES ({placeholders});
+                        """
+
+                    values = [tuple(sanitize_value(v) for v in row) for row in df.values]
+
+                    with connection.cursor() as cursor:
+                        cursor.executemany(sql, values)
+                        inserted = cursor.rowcount
+
+                    if inserted > 0:
+                        UploadMetadata.objects.update_or_create(
+                            table_name=target_table,
+                            defaults={"last_modified": now()},
+                        )
+                        uploaded_sheets.append(f"{sheet_name} → {inserted} rows")
+
+                if is_mapped_dgr_source:
+                    breakdown_inserted, breakdown_duplicates = (
+                        insert_mapped_breakdown_rows(
+                            breakdown_table,
+                            source_breakdown_df,
+                            breakdown_mappings,
+                            {
+                                "provider": provider_name,
+                                "uploaded_by": uploaded_by,
+                                "user_id": (
+                                    mapping_owner.user_id if mapping_owner else None
+                                ),
+                                "provider_id": (
+                                    mapping_owner.provider_id if mapping_owner else None
+                                ),
+                            },
+                            solar_banner_location=solar_banner_location,
+                            source_filename=source_filename,
+                        )
+                    )
+                    if breakdown_inserted:
+                        UploadMetadata.objects.update_or_create(
+                            table_name=breakdown_table,
+                            defaults={"last_modified": now()},
+                        )
+                    uploaded_sheets.append(
+                        f"{sheet_name} → {breakdown_inserted} breakdown rows queued "
+                        f"for classification; {breakdown_duplicates} duplicates discarded"
+                    )
 
             if uploaded_sheets:
                 messages.success(request, f"✅ Uploaded Successfully: {', '.join(uploaded_sheets)}")

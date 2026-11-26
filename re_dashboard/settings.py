@@ -93,6 +93,9 @@ DATABASES = {
         'USER':'root',
         'PASSWORD':'root123',
         'PORT':3306,
+        'OPTIONS': {
+            'charset': 'utf8mb4',
+        },
     }
 }
 

@@ -1,7 +1,93 @@
 import pandas as pd
+from bisect import bisect_left, insort
+from collections import Counter
 from datetime import timedelta
+from math import log, sqrt
 from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
+
+
+EXTENDED_BREAKDOWN_THRESHOLDS = (
+    {
+        "value": "p90",
+        "label": "Component P90",
+        "display": "P90",
+        "minimum_duration_hours": None,
+    },
+    {
+        "value": "1_week",
+        "label": "1 Week",
+        "display": "1 Week",
+        "minimum_duration_hours": 7 * 24,
+    },
+    {
+        "value": "1_month",
+        "label": "1 Month",
+        "display": "1 Month",
+        "minimum_duration_hours": 30 * 24,
+    },
+    {
+        "value": "1_year",
+        "label": "1 Year",
+        "display": "1 Year",
+        "minimum_duration_hours": 365 * 24,
+    },
+)
+
+
+def _window_tfidf_similarities(previous_documents, current_document):
+    documents = previous_documents + [current_document]
+    document_frequencies = Counter(
+        token for document in documents for token in set(document)
+    )
+    if not document_frequencies:
+        return []
+
+    document_count = len(documents)
+    inverse_document_frequencies = {
+        token: log((1 + document_count) / (1 + frequency)) + 1
+        for token, frequency in document_frequencies.items()
+    }
+
+    weighted_documents = []
+    norms = []
+    for document in documents:
+        weighted_document = {
+            token: count * inverse_document_frequencies[token]
+            for token, count in Counter(document).items()
+        }
+        weighted_documents.append(weighted_document)
+        norms.append(sqrt(sum(value * value for value in weighted_document.values())))
+
+    current = weighted_documents[-1]
+    current_norm = norms[-1]
+    if current_norm == 0:
+        return [0.0] * len(previous_documents)
+
+    similarities = []
+    for previous, previous_norm in zip(
+        weighted_documents[:-1],
+        norms[:-1],
+    ):
+        if previous_norm == 0:
+            similarities.append(0.0)
+            continue
+        dot_product = sum(
+            weight * previous.get(token, 0.0)
+            for token, weight in current.items()
+        )
+        similarities.append(dot_product / (current_norm * previous_norm))
+    return similarities
+
+
+def _linear_quantile(sorted_values, quantile):
+    position = (len(sorted_values) - 1) * quantile
+    lower_index = int(position)
+    upper_index = min(lower_index + 1, len(sorted_values) - 1)
+    fraction = position - lower_index
+    return (
+        sorted_values[lower_index]
+        + (sorted_values[upper_index] - sorted_values[lower_index]) * fraction
+    )
 
 
 class BreakdownMLAnalyzer:
@@ -93,10 +179,43 @@ class BreakdownMLAnalyzer:
             raise ValueError("Call load_dataframe() first.")
 
         alerts = []
+        tokenize = self.vectorizer.build_analyzer()
 
-        # Process each WTG
-        for machine in self.data["loc_no"].unique():
-            mdf = self.data[self.data["loc_no"] == machine].reset_index(drop=True)
+        if "provider" in self.data or "source_table" in self.data:
+            source_groups = self.data.get(
+                "source_table",
+                pd.Series("", index=self.data.index),
+            )
+            provider_groups = self.data.get(
+                "provider",
+                pd.Series("", index=self.data.index),
+            )
+            has_provider = (
+                provider_groups.notna()
+                & provider_groups.astype(str).str.strip().ne("")
+            )
+            provider_groups = provider_groups.where(
+                has_provider,
+                source_groups,
+            ).fillna("").astype(str).str.strip().str.casefold()
+            grouped = self.data.assign(
+                _provider_group=provider_groups
+            ).groupby(
+                ["_provider_group", "loc_no"],
+                sort=False,
+                dropna=False,
+            )
+        else:
+            grouped = self.data.groupby("loc_no", sort=False, dropna=False)
+
+        for _, machine_events in grouped:
+            mdf = machine_events.reset_index(drop=True)
+            machine = mdf.loc[0, "loc_no"]
+            event_dates = mdf["gen_date"].tolist()
+            tokenized_remarks = [
+                tokenize(remark)
+                for remark in mdf["breakdown_remarks"].tolist()
+            ]
 
             for i in range(len(mdf)):
                 cur_date = mdf.loc[i, "gen_date"]
@@ -105,28 +224,31 @@ class BreakdownMLAnalyzer:
                 if pd.isna(current_rds_code):
                     current_rds_code = None
 
-                # Filter: previous remarks within time window
-                window_df = mdf[
-                    (mdf["gen_date"] < cur_date)
-                    & (mdf["gen_date"] >= cur_date - timedelta(days=self.days_window))
-                ]
-                if window_df.empty:
+                # Locate only prior events in the time window.
+                window_end = bisect_left(event_dates, cur_date)
+                window_start = bisect_left(
+                    event_dates,
+                    cur_date - timedelta(days=self.days_window),
+                    0,
+                    window_end,
+                )
+                if window_start == window_end:
                     continue
 
-                # Prepare TF-IDF comparison list
-                remarks_list = window_df["breakdown_remarks"].tolist() + [cur_remark]
-                tfidf_matrix = self.vectorizer.fit_transform(remarks_list)
-
-                similarities = cosine_similarity(
-                    tfidf_matrix[-1], tfidf_matrix[:-1]
-                )[0]
+                previous_documents = tokenized_remarks[window_start:window_end]
+                similarities = _window_tfidf_similarities(
+                    previous_documents,
+                    tokenized_remarks[i],
+                )
+                if not similarities:
+                    continue
 
                 # Evaluate each match
                 for j, sim in enumerate(similarities):
                     if sim >= self.similarity_threshold:
 
-                        previous_record = window_df.iloc[j]
-                        prev_date = previous_record["gen_date"]
+                        previous_index = window_start + j
+                        prev_date = event_dates[previous_index]
                         day_gap = abs((cur_date - prev_date).days)
                         severity = self.classify_severity(sim, day_gap)
                         rds_code = current_rds_code
@@ -141,6 +263,7 @@ class BreakdownMLAnalyzer:
 
                         alerts.append({
                             "machine": str(machine),
+                            "provider_label": self._provider_label(mdf.loc[i]),
                             "severity": severity,
                             "similarity": round(float(sim), 2),
                             "date": str(cur_date.date()),
@@ -159,18 +282,35 @@ class BreakdownMLAnalyzer:
 
         return alerts
 
+    @staticmethod
+    def _provider_label(row):
+        provider = row.get("provider")
+        if provider is not None and not pd.isna(provider):
+            provider = str(provider).strip()
+            if provider:
+                return provider
+        source_table = row.get("source_table")
+        if source_table is not None and not pd.isna(source_table):
+            return str(source_table).strip()
+        return None
 
-def detect_extended_breakdowns(events, history=None):
-    """Flag events whose duration exceeds the prior P90 for their component."""
+
+def detect_extended_breakdowns(
+    events,
+    history=None,
+    minimum_duration_hours=None,
+    threshold_label=None,
+):
+    """Flag events that exceed a historical component P90 or fixed duration."""
     if events is None or events.empty:
         return []
     if history is None:
         history = events
 
     required = {"gen_date", "loc_no", "duration_hours"}
-    missing_columns = (required - set(events.columns)) | (
-        required - set(history.columns)
-    )
+    missing_columns = required - set(events.columns)
+    if minimum_duration_hours is None:
+        missing_columns |= required - set(history.columns)
     if missing_columns:
         raise KeyError(f"Missing columns: {missing_columns}")
 
@@ -190,6 +330,53 @@ def detect_extended_breakdowns(events, history=None):
         if component.casefold() not in unusable:
             return ("component", component.casefold()), component, ""
         return None, "", ""
+
+    if minimum_duration_hours is not None:
+        alerts = []
+        for _, row in events.iterrows():
+            event_date = pd.to_datetime(row["gen_date"], errors="coerce")
+            duration = pd.to_numeric(row["duration_hours"], errors="coerce")
+            if (
+                pd.isna(event_date)
+                or pd.isna(duration)
+                or duration < minimum_duration_hours
+            ):
+                continue
+
+            _, component, rds_code = component_for(row)
+            provider = row.get("provider")
+            if provider is None or pd.isna(provider) or not str(provider).strip():
+                provider = row.get("source_table")
+            duration_hours = float(duration)
+            component = component or "Unclassified component"
+            alerts.append({
+                "machine": str(row.get("loc_no", "Unknown")),
+                "provider_label": (
+                    str(provider).strip()
+                    if provider is not None and not pd.isna(provider)
+                    else None
+                ),
+                "date": str(event_date.date()),
+                "severity": "Extended",
+                "is_extended": True,
+                "component": component,
+                "rds_code": rds_code,
+                "duration_hours": round(duration_hours, 2),
+                "threshold_mode": "duration",
+                "threshold_label": threshold_label or "Duration",
+                "threshold_hours": minimum_duration_hours,
+                "p90_hours": None,
+                "excess_hours": round(
+                    duration_hours - minimum_duration_hours,
+                    2,
+                ),
+                "message": (
+                    f"{component} breakdown has lasted {duration_hours:.2f} hours, "
+                    f"meeting the {threshold_label or 'duration'} threshold of "
+                    f"{minimum_duration_hours:g} hours."
+                ),
+            })
+        return alerts
 
     history_rows = []
     for _, row in history.iterrows():
@@ -232,36 +419,49 @@ def detect_extended_breakdowns(events, history=None):
             row = item["row"]
             if row.name not in selected_indices:
                 continue
-            previous_durations = prior_durations.get(item["component_key"], [])
+            component_key = item["component_key"]
+            previous_durations = prior_durations.get(component_key, [])
             if not previous_durations:
                 continue
 
-            p90_hours = float(pd.Series(previous_durations).quantile(0.9))
+            p90_hours = float(_linear_quantile(previous_durations, 0.9))
             if item["duration"] <= p90_hours:
                 continue
 
             machine = str(row.get("loc_no", "Unknown"))
+            provider = row.get("provider")
+            if provider is None or pd.isna(provider) or not str(provider).strip():
+                provider = row.get("source_table")
             duration_hours = item["duration"]
             alerts.append({
                 "machine": machine,
+                "provider_label": (
+                    str(provider).strip()
+                    if provider is not None and not pd.isna(provider)
+                    else None
+                ),
                 "date": str(item["event_date"].date()),
                 "severity": "Extended",
                 "is_extended": True,
                 "component": item["component"],
                 "rds_code": item["rds_code"],
                 "duration_hours": round(duration_hours, 2),
+                "threshold_mode": "p90",
+                "threshold_label": "Component P90",
+                "threshold_hours": round(p90_hours, 2),
                 "p90_hours": round(p90_hours, 2),
                 "excess_hours": round(duration_hours - p90_hours, 2),
                 "message": (
                     f"{item['component']} breakdown lasted {duration_hours:.2f} hours, "
-                    f"exceeding its historical component P90 of {p90_hours:.2f} hours."
+                    f"exceeding its historical component P90 of "
+                    f"{p90_hours:.2f} hours."
                 ),
             })
 
         for item in same_day_rows:
-            prior_durations.setdefault(item["component_key"], []).append(
-                item["duration"]
-            )
+            component_key = item["component_key"]
+            component_durations = prior_durations.setdefault(component_key, [])
+            insort(component_durations, item["duration"])
         index = end_index
 
     return alerts
