@@ -1,6 +1,9 @@
+import csv
+
 from django.shortcuts import render
 
 def wind_dashboard(request):
+    request.session["selected_energy_type"] = "wind"
     return render(request, 'wind_dashboard.html')  # Wind Dashboard
 
 from django.shortcuts import render
@@ -2827,6 +2830,10 @@ from django.contrib import messages
 from django.contrib.auth.decorators import login_required
 from django.db import connection
 from datetime import datetime
+from accounts.breakdown_event_category import (
+    BREAKDOWN_DISPLAY_CATEGORIES,
+    classify_breakdown_display_category,
+)
 
 
 
@@ -3486,6 +3493,25 @@ def _user_breakdown_tables_for_energy_type(tables, username, energy_type):
     ]
 
 
+def _breakdown_provider_from_table(table_name, username, energy_type=None):
+    table_name = str(table_name).strip().lower()
+    username_prefix = f"{str(username).strip().lower()}_"
+    if not table_name.startswith(username_prefix):
+        return None
+
+    if energy_type:
+        suffixes = [f"_{energy_type.strip().lower()}_breakdowndata"]
+        if energy_type.strip().lower() == "wind":
+            suffixes.append("_wind")
+    else:
+        suffixes = ["_wind_breakdowndata", "_solar_breakdowndata", "_wind"]
+    for suffix in suffixes:
+        if table_name.endswith(suffix):
+            provider = table_name[len(username_prefix):-len(suffix)].strip("_")
+            return provider or None
+    return None
+
+
 def _user_wind_breakdown_tables(tables, username):
     return [
         table
@@ -3602,12 +3628,154 @@ def _load_solar_generation_history(breakdown_tables, all_tables):
     return pd.concat(history_frames, ignore_index=True, sort=False)
 
 
-def _paginate_breakdown_alerts(request, alerts, page_size=50):
+def _paginate_breakdown_alerts(request, alerts, page_size=10):
     paginator = Paginator(alerts, page_size)
     page_obj = paginator.get_page(request.GET.get("alert_page", 1))
     query_params = request.GET.copy()
     query_params.pop("alert_page", None)
     return page_obj.object_list, page_obj, query_params.urlencode()
+
+
+def _build_breakdown_management_visuals(alerts, btype):
+    extended = btype == "extended"
+    asset_counts = {}
+    asset_hours = {}
+    component_counts = {}
+    component_hours = {}
+    month_counts = {}
+    severity_counts = {}
+    duration_bands = {
+        "Under 24 hours": 0,
+        "1-7 days": 0,
+        "7-30 days": 0,
+        "Over 30 days": 0,
+    }
+    recorded_hours = []
+    repeat_gaps = []
+
+    def clean_label(value, fallback):
+        if value is None or pd.isna(value):
+            return fallback
+        value = str(value).strip()
+        return value or fallback
+
+    for alert in alerts:
+        asset = clean_label(alert.get("machine"), "Unknown WTG")
+        asset_counts[asset] = asset_counts.get(asset, 0) + 1
+
+        component = next(
+            (
+                label
+                for label in (
+                    clean_label(alert.get("component"), ""),
+                    clean_label(alert.get("standard_component"), ""),
+                    clean_label(alert.get("subsystem_name"), ""),
+                    clean_label(alert.get("system_name"), ""),
+                    clean_label(alert.get("rds_code"), ""),
+                )
+                if label
+            ),
+            "Unclassified",
+        )
+        component_counts[component] = component_counts.get(component, 0) + 1
+
+        event_date = pd.to_datetime(alert.get("date"), errors="coerce")
+        if not pd.isna(event_date):
+            month = event_date.strftime("%Y-%m")
+            month_counts[month] = month_counts.get(month, 0) + 1
+
+        severity = clean_label(alert.get("severity"), "Unknown")
+        severity_counts[severity] = severity_counts.get(severity, 0) + 1
+
+        duration = pd.to_numeric(alert.get("duration_hours"), errors="coerce")
+        if not pd.isna(duration) and duration >= 0:
+            duration = float(duration)
+            recorded_hours.append(duration)
+            asset_hours[asset] = asset_hours.get(asset, 0.0) + duration
+            component_hours[component] = (
+                component_hours.get(component, 0.0) + duration
+            )
+            if duration < 24:
+                duration_bands["Under 24 hours"] += 1
+            elif duration < 7 * 24:
+                duration_bands["1-7 days"] += 1
+            elif duration < 30 * 24:
+                duration_bands["7-30 days"] += 1
+            else:
+                duration_bands["Over 30 days"] += 1
+
+        gap = pd.to_numeric(alert.get("day_gap"), errors="coerce")
+        if not pd.isna(gap) and gap >= 0:
+            repeat_gaps.append(float(gap))
+
+    def ranked_data(counts, hours):
+        labels = set(counts) | set(hours)
+        rows = [
+            {
+                "label": label,
+                "count": counts.get(label, 0),
+                "hours": round(hours.get(label, 0.0), 2),
+            }
+            for label in labels
+        ]
+        sort_field = "hours" if extended else "count"
+        return sorted(
+            rows,
+            key=lambda row: (-row[sort_field], row["label"].casefold()),
+        )[:10]
+
+    if month_counts:
+        month_range = pd.period_range(
+            min(month_counts),
+            max(month_counts),
+            freq="M",
+        )
+        monthly_data = [
+            {
+                "label": month.strftime("%b %Y"),
+                "count": month_counts.get(str(month), 0),
+            }
+            for month in month_range
+        ]
+    else:
+        monthly_data = []
+    total_hours = sum(recorded_hours)
+    return {
+        "management_monthly_data": monthly_data,
+        "management_asset_data": ranked_data(asset_counts, asset_hours),
+        "management_component_data": ranked_data(
+            component_counts,
+            component_hours,
+        ),
+        "management_severity_data": [
+            {"label": severity, "count": severity_counts.get(severity, 0)}
+            for severity in ("Critical", "High", "Medium", "Low", "Unknown")
+            if severity_counts.get(severity, 0)
+        ],
+        "management_duration_data": [
+            {"label": label, "count": count}
+            for label, count in duration_bands.items()
+            if count
+        ],
+        "management_kpis": {
+            "average_repeat_gap_days": (
+                round(sum(repeat_gaps) / len(repeat_gaps), 1)
+                if repeat_gaps
+                else None
+            ),
+            "recorded_duration_hours": round(total_hours, 1),
+            "average_duration_hours": (
+                round(total_hours / len(recorded_hours), 1)
+                if recorded_hours
+                else None
+            ),
+            "average_alerts_per_wtg": (
+                round(len(alerts) / len(asset_counts), 1)
+                if asset_counts
+                else 0
+            ),
+        },
+    }
 
 
 def _duration_hours_from_bounds(start, end):
@@ -3682,10 +3850,65 @@ def _build_breakdown_hours_dashboard_data(
             ),
         })
 
+    average_incidents_per_asset = (
+        total_incidents / total_wtgs if total_wtgs else 0
+    )
+    average_event_duration = (
+        total_hours / total_incidents if total_incidents else 0
+    )
+    priority_order = {
+        "Recurring + prolonged": 0,
+        "Recurring": 1,
+        "Prolonged": 2,
+        "Within fleet average": 3,
+    }
+
+    def get_decision_signal(row):
+        is_recurring = row["incidents"] > average_incidents_per_asset
+        is_prolonged = row["avg_incident_dur"] > round(average_event_duration, 2)
+        if is_recurring and is_prolonged:
+            return "Recurring + prolonged"
+        if is_recurring:
+            return "Recurring"
+        if is_prolonged:
+            return "Prolonged"
+        return "Within fleet average"
+
+    priority_rows = sorted(
+        table_data,
+        key=lambda row: (
+            priority_order[get_decision_signal(row)],
+            -row["incidents"],
+            -row["avg_incident_dur"],
+            -row["hours"],
+            row["wtg"],
+        ),
+    )
+    priority_table_data = [
+        {
+            **row,
+            "priority_rank": rank,
+            "decision_signal": get_decision_signal(row),
+        }
+        for rank, row in enumerate(priority_rows, start=1)
+    ]
+
     monthly_categories = []
     monthly_values = []
+    monthly_trend_data = []
     if monthly_hours:
+        first_month = datetime.strptime(min(monthly_hours), "%Y-%m")
         latest_month = datetime.strptime(max(monthly_hours), "%Y-%m")
+        first_month_index = first_month.year * 12 + first_month.month - 1
+        latest_month_index = latest_month.year * 12 + latest_month.month - 1
+        for month_index in range(first_month_index, latest_month_index + 1):
+            year, month = divmod(month_index, 12)
+            month_key = f"{year:04d}-{month + 1:02d}"
+            monthly_trend_data.append({
+                "month": month_key,
+                "hours": round(monthly_hours.get(month_key, 0), 2),
+            })
+
         for offset in range(11, -1, -1):
             month_index = latest_month.year * 12 + latest_month.month - 1 - offset
             year, month = divmod(month_index, 12)
@@ -3695,30 +3918,42 @@ def _build_breakdown_hours_dashboard_data(
             )
             monthly_values.append(round(monthly_hours.get(month_key, 0), 2))
 
-    top_causes = [
+    all_causes = [
         {"cause": cause, "hours": round(hours, 2)}
         for cause, hours in sorted(
             cause_hours.items(),
             key=lambda item: (-item[1], item[0]),
         )
         if hours > 0
-    ][:5]
+    ]
+    top_causes = all_causes[:5]
     all_wtgs = [
-        {"wtg": row["wtg"], "hours": row["hours"]}
+        {
+            "wtg": row["wtg"],
+            "hours": row["hours"],
+            "incidents": row["incidents"],
+            "avg_incident_dur": row["avg_incident_dur"],
+        }
         for row in table_data
     ]
     legacy_chart_data = [
         {"wtg": row["wtg"], "breakdown": row["breakdown"]}
         for row in table_data
     ]
+    repeat_asset_count = sum(
+        1 for row in table_data if row["incidents"] > 1
+    )
 
     return {
         "all_wtgs_json": json.dumps(all_wtgs),
         "monthly_cats_json": json.dumps(monthly_categories),
         "monthly_bd_json": json.dumps(monthly_values),
+        "monthly_trend_json": json.dumps(monthly_trend_data),
         "top_causes_json": json.dumps(top_causes),
+        "all_causes_json": json.dumps(all_causes),
         "chart_data": json.dumps(legacy_chart_data),
         "table_data": table_data,
+        "priority_table_data": priority_table_data,
         "total_breakdown": round(total_hours, 2),
         "kpi_total_hrs": round(total_hours, 2),
         "kpi_worst_hrs": round(ranked_wtgs[0][1], 2) if ranked_wtgs else 0,
@@ -3728,10 +3963,28 @@ def _build_breakdown_hours_dashboard_data(
         "kpi_total_wtgs": total_wtgs,
         "kpi_top_cause": top_causes[0]["cause"] if top_causes else "N/A",
         "kpi_top_cause_hrs": top_causes[0]["hours"] if top_causes else 0,
+        "kpi_repeat_assets": repeat_asset_count,
+        "kpi_repeat_asset_share": (
+            round(repeat_asset_count / total_wtgs * 100, 1)
+            if total_wtgs else 0
+        ),
         "kpi_avg_trip_dur": (
             round(total_hours / total_incidents, 2) if total_incidents else 0
         ),
+        "category_cards": _build_breakdown_category_cards({}, {}),
     }
+
+
+def _build_breakdown_category_cards(category_counts, category_hours):
+    return [
+        {
+            "code": code,
+            "label": label,
+            "count": int(category_counts.get(code, 0) or 0),
+            "hours": round(float(category_hours.get(code, 0) or 0), 2),
+        }
+        for code, label in BREAKDOWN_DISPLAY_CATEGORIES.items()
+    ]
 
 
 @login_required
@@ -3855,6 +4108,9 @@ def wind_breakdown_hours(request):
         )
 
         provider_col = _breakdown_column(cols, "provider", "oem")
+        table_provider = _breakdown_provider_from_table(
+            table_name, user, "wind"
+        )
         uploaded_by_col = _breakdown_column(
             cols, "uploaded_by", "uploaded_user", "uploader", "username"
         )
@@ -3878,6 +4134,18 @@ def wind_breakdown_hours(request):
 
         if not wtg_col:
             continue
+        if providers and not provider_col and table_provider not in providers:
+            continue
+
+        has_unattributed_rows = False
+        if provider_col and table_provider:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f"SELECT 1 FROM `{table_name}` "
+                    f"WHERE `{provider_col}` IS NULL "
+                    f"OR TRIM(`{provider_col}`) = '' LIMIT 1"
+                )
+                has_unattributed_rows = bool(cursor.fetchall())
 
         # ----------------------------------------------------
         # BUILD WHERE CLAUSE
@@ -3898,7 +4166,18 @@ def wind_breakdown_hours(request):
                 conditions.append(f"`{col}` IN ({placeholders})")
                 params.extend(values)
 
-        add_in(provider_col, providers)
+        if provider_col and providers:
+            placeholders = ",".join(["%s"] * len(providers))
+            if table_provider in providers and has_unattributed_rows:
+                conditions.append(
+                    f"(`{provider_col}` IN ({placeholders}) "
+                    f"OR `{provider_col}` IS NULL OR TRIM(`{provider_col}`) = '')"
+                )
+                params.extend(providers)
+            else:
+                add_in(provider_col, providers)
+        else:
+            add_in(provider_col, providers)
         add_in(uploaded_by_col, uploaded_by)
         add_in(customer_col, customers)
         add_in(state_col, states)
@@ -3952,8 +4231,8 @@ def wind_breakdown_hours(request):
             wtg_key = str(wtg)
             breakdown_hours[wtg_key] += hrs_val
             incident_counts[wtg_key] += int(incidents or 0)
-            if provider:
-                provider_by_wtg[wtg_key] = str(provider)
+            if provider or table_provider:
+                provider_by_wtg[wtg_key] = str(provider or table_provider)
 
         if date_col:
             month_expression = f"DATE_FORMAT(`{date_col}`, '%%Y-%%m')"
@@ -4025,6 +4304,8 @@ def wind_breakdown_hours(request):
                 return [str(r[0]) for r in cursor.fetchall() if r[0]]
 
         distincts["providers"].update(distinct_list(provider_col))
+        if table_provider and (not provider_col or has_unattributed_rows):
+            distincts["providers"].add(table_provider)
         distincts["uploaded_by"].update(distinct_list(uploaded_by_col))
         distincts["customers"].update(distinct_list(customer_col))
         distincts["states"].update(distinct_list(state_col))
@@ -4344,11 +4625,27 @@ def wind_breakdown_log(request):
         remarks_col = _breakdown_column(cols, *remarks_candidates)
 
         provider_col = _breakdown_column(cols, *provider_candidates)
+        table_provider = _breakdown_provider_from_table(
+            table, user, "wind"
+        )
         uploaded_by_col = _breakdown_column(cols, *uploaded_by_candidates)
         customer_col = _breakdown_column(
             cols, *customer_candidates, "customername", "client"
         )
         state_col = _breakdown_column(cols, *state_candidates, "statename")
+
+        if providers and not provider_col and table_provider not in providers:
+            continue
+
+        has_unattributed_rows = False
+        if provider_col and table_provider:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f"SELECT 1 FROM `{table}` "
+                    f"WHERE `{provider_col}` IS NULL "
+                    f"OR TRIM(`{provider_col}`) = '' LIMIT 1"
+                )
+                has_unattributed_rows = bool(cursor.fetchall())
 
         # WHERE CLAUSE
         conditions, params = [], []
@@ -4365,7 +4662,18 @@ def wind_breakdown_log(request):
                 conditions.append(f"`{col}` IN ({placeholders})")
                 params.extend(vals)
 
-        add_in(provider_col, providers)
+        if provider_col and providers:
+            placeholders = ",".join(["%s"] * len(providers))
+            if table_provider in providers and has_unattributed_rows:
+                conditions.append(
+                    f"(`{provider_col}` IN ({placeholders}) "
+                    f"OR `{provider_col}` IS NULL OR TRIM(`{provider_col}`) = '')"
+                )
+                params.extend(providers)
+            else:
+                add_in(provider_col, providers)
+        else:
+            add_in(provider_col, providers)
         add_in(uploaded_by_col, uploaded_by)
         add_in(customer_col, customers)
         add_in(state_col, states)
@@ -4425,7 +4733,11 @@ def wind_breakdown_log(request):
                 "state": row[idx.get(state_col)] if state_col else "",
                 "site": row[idx.get(site_col)] if site_col else "",
                 "wtg": row[idx.get(wec_col)] if wec_col else "",
-                "provider": row[idx.get(provider_col)] if provider_col else "",
+                "provider": (
+                    (row[idx.get(provider_col)] if provider_col else None)
+                    or table_provider
+                    or ""
+                ),
                 "uploaded_by": row[idx.get(uploaded_by_col)] if uploaded_by_col else "",
                 "customer": row[idx.get(customer_col)] if customer_col else "",
                 "remark": row[idx.get(remarks_col)] if remarks_col else "",
@@ -4436,6 +4748,7 @@ def wind_breakdown_log(request):
 
             # Collect distincts
             if provider_col and row[idx.get(provider_col)]: providers_set.add(str(row[idx.get(provider_col)]))
+            elif table_provider: providers_set.add(table_provider)
             if uploaded_by_col and row[idx.get(uploaded_by_col)]:
                 uploaded_by_set.add(str(row[idx.get(uploaded_by_col)]))
             if customer_col and row[idx.get(customer_col)]: customers_set.add(str(row[idx.get(customer_col)]))
@@ -4509,6 +4822,8 @@ def _canonical_overall_breakdown_context(request, table_names):
     cause_hours = defaultdict(float)
     provider_options = set()
     wtg_options = set()
+    category_counts = defaultdict(int)
+    category_hours = defaultdict(float)
 
     for table_name in table_names:
         with connection.cursor() as cursor:
@@ -4536,6 +4851,11 @@ def _canonical_overall_breakdown_context(request, table_names):
         genhrs_col = _breakdown_column(columns, "genhrs", "generation_hours", "gen_hours")
         ohrs_col = _breakdown_column(columns, "ohrs", "operating_hours", "opr_hrs")
         provider_col = _breakdown_column(columns, "provider", "oem", "manufacturer")
+        table_provider = _breakdown_provider_from_table(
+            table_name,
+            getattr(getattr(request, "user", None), "username", ""),
+            request.GET.get("energy_type") or None,
+        )
         system_col = _breakdown_column(columns, "system_name", "system")
         subsystem_col = _breakdown_column(columns, "subsystem_name", "subsystem")
         component_col = _breakdown_column(
@@ -4544,12 +4864,25 @@ def _canonical_overall_breakdown_context(request, table_names):
         category_col = _breakdown_column(
             columns, "event_category", "category", "breakdown_category"
         )
+        category_source_col = _breakdown_column(columns, "event_category_source")
         rds_code_col = _breakdown_column(columns, "rds_code")
         remarks_col = _breakdown_column(
             columns, "breakdown_remarks", "remarks", "remark", "description"
         )
         if not wtg_col:
             continue
+        if providers and not provider_col and table_provider not in providers:
+            continue
+
+        has_unattributed_rows = False
+        if provider_col and table_provider:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    f"SELECT 1 FROM `{table_name}` "
+                    f"WHERE `{provider_col}` IS NULL "
+                    f"OR TRIM(`{provider_col}`) = '' LIMIT 1"
+                )
+                has_unattributed_rows = bool(cursor.fetchall())
 
         conditions = []
         params = []
@@ -4562,7 +4895,17 @@ def _canonical_overall_breakdown_context(request, table_names):
         for column, values in ((provider_col, providers), (wtg_col, wtgs)):
             if column and values:
                 placeholders = ", ".join(["%s"] * len(values))
-                conditions.append(f"`{column}` IN ({placeholders})")
+                if (
+                    column == provider_col
+                    and table_provider in values
+                    and has_unattributed_rows
+                ):
+                    conditions.append(
+                        f"(`{column}` IN ({placeholders}) "
+                        f"OR `{column}` IS NULL OR TRIM(`{column}`) = '')"
+                    )
+                else:
+                    conditions.append(f"`{column}` IN ({placeholders})")
                 params.extend(values)
         where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
 
@@ -4604,8 +4947,34 @@ def _canonical_overall_breakdown_context(request, table_names):
                 wtg_key = str(wtg)
                 breakdown_hours[wtg_key] += float(hours or 0)
                 incident_counts[wtg_key] += int(incidents or 0)
-                if provider:
-                    provider_by_wtg[wtg_key] = str(provider)
+                if provider or table_provider:
+                    provider_by_wtg[wtg_key] = str(provider or table_provider)
+
+        category_expressions = [
+            f"`{category_col}`" if category_col else "NULL",
+            f"`{category_source_col}`" if category_source_col else "NULL",
+            f"`{remarks_col}`" if remarks_col else "NULL",
+            f"`{rds_code_col}`" if rds_code_col else "NULL",
+        ]
+        with connection.cursor() as cursor:
+            cursor.execute(
+                f"""
+                SELECT {", ".join(category_expressions)}, {hours_expression}
+                FROM `{table_name}`
+                {where_clause}
+                """,
+                params,
+            )
+            for category, category_source, remarks, rds_code, hours in cursor.fetchall():
+                display_category = classify_breakdown_display_category(
+                    category=category,
+                    category_source=category_source,
+                    raw_remark=remarks,
+                    rds_code=rds_code,
+                    duration_hrs=hours,
+                )
+                category_counts[display_category] += 1
+                category_hours[display_category] += max(float(hours or 0), 0)
 
         if date_col:
             month_expression = f"DATE_FORMAT(`{date_col}`, '%%Y-%%m')"
@@ -4674,6 +5043,8 @@ def _canonical_overall_breakdown_context(request, table_names):
                     values.update(
                         str(row[0]) for row in cursor.fetchall() if row[0]
                     )
+        if table_provider and (not provider_col or has_unattributed_rows):
+            provider_options.add(table_provider)
 
     dashboard_data = _build_breakdown_hours_dashboard_data(
         breakdown_hours,
@@ -4681,6 +5052,10 @@ def _canonical_overall_breakdown_context(request, table_names):
         provider_by_wtg,
         monthly_hours,
         cause_hours,
+    )
+    dashboard_data["category_cards"] = _build_breakdown_category_cards(
+        category_counts,
+        category_hours,
     )
     return {
         **dashboard_data,
@@ -4701,7 +5076,7 @@ def _canonical_overall_breakdown_context(request, table_names):
 @login_required
 def dashboard_breakdown(request):
     user = request.user.username.lower()
-    energy_type = request.GET.get("energy_type", "wind").strip().lower()
+    energy_type = _selected_energy_type(request)
     if energy_type not in {"wind", "solar"}:
         energy_type = "wind"
 
@@ -4725,7 +5100,22 @@ def dashboard_breakdown(request):
         if table.lower().endswith("_breakdowndata")
     ]
     if canonical_tables:
-        context = _canonical_overall_breakdown_context(request, canonical_tables)
+        canonical_providers = {
+            _breakdown_provider_from_table(table, user, energy_type)
+            for table in canonical_tables
+        }
+        additional_legacy_tables = [
+            table
+            for table in user_tables
+            if table.lower().endswith("_wind")
+            and _breakdown_provider_from_table(table, user, "wind")
+            and _breakdown_provider_from_table(table, user, "wind")
+            not in canonical_providers
+        ]
+        context = _canonical_overall_breakdown_context(
+            request,
+            canonical_tables + additional_legacy_tables,
+        )
         context["energy_type"] = energy_type
         return render(request, "dashboard_breakdown.html", context)
 
@@ -4747,6 +5137,19 @@ def dashboard_breakdown(request):
             "no_data": True,
             "no_data_msg": "No breakdown data found for your account.",
         })
+
+    if len(table_names) > 1:
+        provider_tables = [
+            table for table in table_names
+            if _breakdown_provider_from_table(table, user, "wind")
+        ]
+        if provider_tables:
+            context = _canonical_overall_breakdown_context(
+                request,
+                provider_tables,
+            )
+            context["energy_type"] = energy_type
+            return render(request, "dashboard_breakdown.html", context)
 
     table_name = sorted(table_names)[-1]
 
@@ -4793,6 +5196,14 @@ def dashboard_breakdown(request):
     col_fm = _pick(col_map, "fm", "force majeure")
     col_s = _pick(col_map, "s", "schedule", "scheduled services", "gs", "grid shutdown")
     col_u = _pick(col_map, "u", "unscheduled services", "unscheduled", "uptime", "avail")
+    col_event_category = _pick(
+        col_map, "event category", "event_category", "breakdown category", "category"
+    )
+    col_event_category_source = _pick(col_map, "event category source")
+    col_rds_code = _pick(col_map, "rds code", "rds_code")
+    col_duration = _pick(
+        col_map, "duration hours", "duration_hrs", "breakdown hours", "duration"
+    )
     category_columns = [
         column for column in (col_gf, col_fm, col_s, col_u) if column
     ]
@@ -4854,6 +5265,8 @@ def dashboard_breakdown(request):
     # --- Data aggregation
     legacy_incident_counts = defaultdict(int)
     legacy_monthly_hours = defaultdict(float)
+    category_counts = defaultdict(int)
+    category_hours = defaultdict(float)
     with connection.cursor() as cursor:
         if has_breakdown:
             label_col = col_oem or col_customer
@@ -4892,6 +5305,22 @@ def dashboard_breakdown(request):
             )
             for index, column in enumerate(category_columns):
                 summary[f"total_{category_keys[column]}"] = float(totals[index] or 0)
+                category_hours[category_keys[column]] = float(totals[index] or 0)
+
+            count_expressions = [
+                f"SUM(CASE WHEN COALESCE(`{column}`, 0) > 0 THEN 1 ELSE 0 END)"
+                for column in category_columns
+            ]
+            cursor.execute(
+                f"SELECT {', '.join(count_expressions)} "
+                f"FROM `{table_name}` {where_clause}",
+                params,
+            )
+            category_row_counts = cursor.fetchone() or ()
+            for index, column in enumerate(category_columns):
+                category_counts[category_keys[column]] = int(
+                    category_row_counts[index] or 0
+                )
 
             active_category_checks = [
                 f"COALESCE(`{column}`, 0) > 0" for column in category_columns
@@ -4934,7 +5363,7 @@ def dashboard_breakdown(request):
             treemap_data = []
             summary = {"total_gf": 0, "total_fm": 0, "total_s": 0, "total_u": 0}
 
-            if col_remarks:
+            if col_remarks or col_event_category:
                 def extract_hours(text):
                     if not text:
                         return 0
@@ -4949,51 +5378,61 @@ def dashboard_breakdown(request):
 
                 select_col_for_label = col_customer or col_oem or col_wtg
                 date_expression = f"`{col_date}`" if col_date else "NULL"
-
+                optional_expressions = [
+                    f"`{column}`" if column else "NULL"
+                    for column in (
+                        col_event_category,
+                        col_event_category_source,
+                        col_rds_code,
+                        col_duration,
+                    )
+                ]
+                remarks_expression = f"`{col_remarks}`" if col_remarks else "NULL"
                 cursor.execute(f"""
-                    SELECT `{select_col_for_label}`, `{col_wtg}`, `{col_remarks}`,
+                    SELECT `{select_col_for_label}`, `{col_wtg}`,
+                           {", ".join(optional_expressions)}, {remarks_expression},
                            {date_expression}
                     FROM `{table_name}` {where_clause};
                 """, params)
                 rows = cursor.fetchall()
 
                 # --- Build raw list
-                for label, wtg_val, remarks, event_date in rows:
+                for row in rows:
+                    label, wtg_val = row[:2]
+                    category, category_source, rds_code, duration = row[2:6]
+                    remarks, event_date = row[6:8]
+                    code = classify_breakdown_display_category(
+                        category=category,
+                        category_source=category_source,
+                        raw_remark=remarks,
+                        rds_code=rds_code,
+                        duration_hrs=duration,
+                    )
+                    remark_hours = extract_hours(remarks)
+                    try:
+                        duration_hours = parse_time_to_hours(duration)
+                    except (TypeError, ValueError):
+                        duration_hours = 0
+                    hours = remark_hours or duration_hours or 1
+                    category_counts[code] += 1
+                    category_hours[code] += hours
+                    summary[f"total_{code.lower()}"] += hours
+                    if wtg_val is not None:
+                        legacy_incident_counts[str(wtg_val)] += 1
+                    parsed_date = parse_date_like(event_date)
+                    if parsed_date:
+                        month_key = parsed_date.strftime("%Y-%m")
+                        legacy_monthly_hours[month_key] += hours
+
                     gf = fm = s = u = 0.0
-                    if remarks:
-                        rtext = str(remarks).lower()
-
-                        # Grid Failure / Breakdown
-                        if any(k in rtext for k in ["bd", "breakdown", "grid feeding error", "gf"]):
-                            hrs = extract_hours(rtext)
-                            gf += hrs if hrs else 1
-                            summary["total_gf"] += hrs if hrs else 1
-
-                        # Force Majeure
-                        if any(k in rtext for k in ["fm", "force majeure"]):
-                            hrs = extract_hours(rtext)
-                            fm += hrs if hrs else 1
-                            summary["total_fm"] += hrs if hrs else 1
-
-                        # Scheduled / Grid Shutdown
-                        if any(k in rtext for k in ["gs", "shutdown", "grid shutdown", "schedule", "s"]):
-                            hrs = extract_hours(rtext)
-                            s += hrs if hrs else 1
-                            summary["total_s"] += hrs if hrs else 1
-
-                        # Unscheduled / Maintenance
-                        if any(k in rtext for k in ["pm", "maintenance", "visual maintenance", "preventive maintenance"]):
-                            hrs = extract_hours(rtext)
-                            u += hrs if hrs else 1
-                            summary["total_u"] += hrs if hrs else 1
-
-                    if gf or fm or s or u:
-                        if wtg_val is not None:
-                            legacy_incident_counts[str(wtg_val)] += 1
-                        parsed_date = parse_date_like(event_date)
-                        if parsed_date:
-                            month_key = parsed_date.strftime("%Y-%m")
-                            legacy_monthly_hours[month_key] += gf + fm + s + u
+                    if code == "GF":
+                        gf = hours
+                    elif code == "FM":
+                        fm = hours
+                    elif code == "S":
+                        s = hours
+                    else:
+                        u = hours
 
                     treemap_data.append({
                         "oem": label or "Unknown",
@@ -5074,6 +5513,10 @@ def dashboard_breakdown(request):
         provider_by_wtg,
         legacy_monthly_hours,
         cause_hours,
+    )
+    dashboard_data["category_cards"] = _build_breakdown_category_cards(
+        category_counts,
+        category_hours,
     )
     context.update(dashboard_data)
     context.update({
@@ -5922,6 +6365,7 @@ import pandas as pd
 from .ml_utils import (
     EXTENDED_BREAKDOWN_THRESHOLDS,
     BreakdownMLAnalyzer,
+    build_consecutive_breakdown_episodes,
     detect_extended_breakdowns,
 )
 from .recurrence_risk import (
@@ -5936,10 +6380,12 @@ from .recurrence_risk import (
 from .predictive_analysis import (
     REGRESSION_TARGETS,
     analyze_predictive_failures,
+    build_prescriptive_visualizations,
 )
 from .solar_analysis import (
     build_solar_breakdown_episodes,
     build_solar_prescriptions,
+    build_solar_visualization_context,
     calculate_solar_financial_exposure,
     summarize_solar_episodes,
 )
@@ -5953,8 +6399,22 @@ def breakdown_analysis(request):
 
 
 @login_required
+def solar_breakdown_analysis(request):
+    return _breakdown_analysis(request, energy_type_override="solar")
+
+
+@login_required
 def recurrence_risk(request):
     return _breakdown_analysis(request, recurrence_only=True)
+
+
+@login_required
+def solar_recurrence_risk(request):
+    return _breakdown_analysis(
+        request,
+        recurrence_only=True,
+        energy_type_override="solar",
+    )
 
 
 @login_required
@@ -5963,8 +6423,38 @@ def predictive_analysis(request):
 
 
 @login_required
+def solar_predictive_analysis(request):
+    return _breakdown_analysis(
+        request,
+        default_btype="predictive",
+        energy_type_override="solar",
+    )
+
+
+@login_required
 def prescriptive_analysis(request):
     return _breakdown_analysis(request, default_btype="prescriptive")
+
+
+@login_required
+def solar_prescriptive_analysis(request):
+    return _breakdown_analysis(
+        request,
+        default_btype="prescriptive",
+        energy_type_override="solar",
+    )
+
+
+def _selected_energy_type(request, default="wind"):
+    session = getattr(request, "session", None)
+    selected = session.get("selected_energy_type") if session is not None else None
+    if selected not in {"wind", "solar"}:
+        selected = request.GET.get("energy_type")
+    selected = (selected or default).strip().lower()
+    selected = selected if selected in {"wind", "solar"} else default
+    if session is not None:
+        session["selected_energy_type"] = selected
+    return selected
 
 
 def _breakdown_analysis_cache_key(
@@ -6009,20 +6499,38 @@ def _predictive_analysis_cache_key(
     regression_target,
     energy_type="wind",
     analysis_variant="predictive",
+    selected_filters=None,
 ):
+    scope_filters = tuple(sorted((selected_filters or {}).items()))
     return _breakdown_analysis_cache_key(
         username,
         table_names,
-        (analysis_variant, energy_type, regression_target),
+        (analysis_variant, energy_type, regression_target, scope_filters),
         "predictive-analysis",
     )
 
 
-def _recurrence_analysis_cache_key(username, table_names, selected_filters):
+def _recurrence_analysis_cache_key(
+    username,
+    table_names,
+    selected_filters,
+    energy_type="wind",
+):
+    analysis_variant = (
+        (
+            "recurrence_provider_table_source_v2_solar_visualizations_v1",
+            tuple(sorted(selected_filters.items())),
+        )
+        if energy_type == "solar"
+        else (
+            "recurrence_provider_table_source_v2",
+            tuple(sorted(selected_filters.items())),
+        )
+    )
     return _breakdown_analysis_cache_key(
         username,
         table_names,
-        ("recurrence", tuple(sorted(selected_filters.items()))),
+        analysis_variant,
         "recurrence-analysis",
     )
 
@@ -6033,9 +6541,270 @@ def _display_recurrence_filter_value(value):
     return str(value).strip()
 
 
-def _breakdown_analysis(request, recurrence_only=False, default_btype=None):
+def _build_analysis_scope_filters(
+    events,
+    selected_filters,
+    provider_options=None,
+):
+    labels = {
+        "provider": "OEM / Provider",
+        "site": "Site",
+        "state": "State",
+    }
+    scope_filters = []
+    for field, label in labels.items():
+        if field in events.columns:
+            values = events[field].dropna().astype(str).str.strip()
+            option_values = {value for value in values if value}
+            has_missing = (
+                events[field].isna().any()
+                or events[field].astype(str).str.strip().eq("").any()
+            )
+        else:
+            option_values = set()
+            has_missing = True
+
+        if field == "provider":
+            option_values.update(
+                str(value).strip()
+                for value in (provider_options or [])
+                if value and str(value).strip()
+            )
+        options = sorted(option_values, key=natural_sort_key)
+        option_items = [
+            {"value": value, "label": value}
+            for value in options
+        ]
+        if has_missing:
+            option_items.insert(
+                0,
+                {"value": "__missing__", "label": "Unknown / Not provided"},
+            )
+        scope_filters.append({
+            "name": field,
+            "label": label,
+            "selected": selected_filters.get(field, ""),
+            "options": option_items,
+        })
+    return scope_filters
+
+
+def _apply_analysis_scope_filters(events, selected_filters):
+    filtered = events.copy()
+    for field in ("provider", "site", "state"):
+        if field not in filtered.columns:
+            filtered[field] = pd.NA
+    return filter_recurrence_events(filtered, selected_filters)
+
+
+def _attach_predictive_component_names(events, energy_type):
+    result = events.copy()
+    taxonomy_fields = (
+        "subsystem_name",
+        "system_name",
+        "standard_component",
+    )
+    for field in taxonomy_fields:
+        if field not in result:
+            result[field] = pd.NA
+        result[field] = result[field].replace("", pd.NA)
+        placeholders = result[field].astype("string").str.strip().str.casefold().isin({
+            "uncategorized",
+            "uncategorised",
+            "unknown",
+            "unmapped",
+            "unmapped remark",
+            "unclassified",
+        })
+        result.loc[placeholders, field] = pd.NA
+
+    if "rds_code" not in result:
+        return result
+    rds_codes = result["rds_code"].dropna().astype(str).str.strip().unique()
+    if len(rds_codes) == 0:
+        return result
+
+    from accounts.models import RDSCatalog
+
+    catalog = {
+        code: {
+            "subsystem_name": subsystem,
+            "system_name": system,
+            "standard_component": component,
+        }
+        for code, subsystem, system, component in RDSCatalog.objects.filter(
+            energy_type=energy_type,
+            rds_code__in=rds_codes,
+        ).values_list(
+            "rds_code",
+            "subsystem_name",
+            "system_name",
+            "standard_component",
+        )
+    }
+    for field in taxonomy_fields:
+        mapped_values = result["rds_code"].map(
+            lambda code: catalog.get(str(code).strip(), {}).get(field)
+        )
+        result[field] = result[field].where(result[field].notna(), mapped_values)
+    return result
+
+
+def _safe_csv_text(value):
+    text = "" if value is None else str(value)
+    if text.startswith(("=", "+", "-", "@", "\t", "\r")):
+        return "'" + text
+    return text
+
+
+def _predictive_analysis_csv_response(analysis, energy_type):
+    response = HttpResponse(content_type="text/csv; charset=utf-8")
+    response["Content-Disposition"] = (
+        f'attachment; filename="predictive_analysis_{energy_type}.csv"'
+    )
+    response.write("\ufeff")
+    writer = csv.writer(response)
+    regression_header = analysis.get("regression_label", "Predicted value")
+    regression_unit = analysis.get("regression_unit")
+    if regression_unit:
+        regression_header = f"{regression_header} ({regression_unit})"
+    writer.writerow([
+        "Asset / WTG",
+        "Provider",
+        "Site",
+        "Component / system",
+        "Latest failure date",
+        "Failures in past 90 days",
+        "30-day failure probability (%)",
+        regression_header,
+    ])
+    for prediction in analysis.get("predictions", []):
+        probability = prediction.get("probability_percent")
+        predicted_value = prediction.get("predicted_value")
+        writer.writerow([
+            _safe_csv_text(prediction.get("asset")),
+            _safe_csv_text(prediction.get("provider")),
+            _safe_csv_text(prediction.get("site") or "Not recorded"),
+            _safe_csv_text(prediction.get("component") or "Unclassified component"),
+            _safe_csv_text(prediction.get("date")),
+            prediction.get("failures_last_90d", ""),
+            probability if probability is not None else "Not available",
+            predicted_value if predicted_value is not None else "Not available",
+        ])
+    return response
+
+
+def _prescriptive_analysis_csv_response(analysis, energy_type):
+    response = HttpResponse(content_type="text/csv; charset=utf-8")
+    response["Content-Disposition"] = (
+        f'attachment; filename="prescriptive_analysis_{energy_type}.csv"'
+    )
+    response.write("\ufeff")
+    writer = csv.writer(response)
+
+    if energy_type == "solar":
+        writer.writerow([
+            "Equipment item",
+            "Provider",
+            "Component",
+            "Weather trigger",
+            "Recommended O&M action",
+            "Potential savings (INR)",
+            "Target completion",
+            "Risk score",
+        ])
+        for work_order in analysis.get("work_orders", []):
+            savings = work_order.get("avoidable_loss_inr")
+            writer.writerow([
+                _safe_csv_text(work_order.get("asset")),
+                _safe_csv_text(work_order.get("provider")),
+                _safe_csv_text(
+                    work_order.get("component")
+                    or "Unclassified component"
+                ),
+                _safe_csv_text(
+                    work_order.get("weather_trigger") or "Not established"
+                ),
+                _safe_csv_text(work_order.get("recommendation")),
+                savings if savings is not None else "Unavailable",
+                _safe_csv_text(work_order.get("target_sla")),
+                work_order.get("risk_index", ""),
+            ])
+        return response
+
+    regression_header = analysis.get("regression_label", "Predicted value")
+    regression_unit = analysis.get("regression_unit")
+    if regression_unit:
+        regression_header = f"{regression_header} ({regression_unit})"
+    writer.writerow([
+        "Asset / WTG",
+        "Provider",
+        "Component",
+        "Latest failure date",
+        "30-day failure probability (%)",
+        regression_header,
+        "Estimated repair downtime (hours)",
+        "Prescriptive recommendation",
+    ])
+    high_risk_threshold = analysis.get("high_risk_threshold", 0.7)
+    for prediction in analysis.get("predictions", []):
+        probability = prediction.get("probability")
+        if probability is None:
+            recommendation = "Review component history; risk score unavailable."
+        elif probability >= high_risk_threshold:
+            recommendation = (
+                "Prioritize inspection and prepare corrective maintenance."
+            )
+        elif probability >= 0.4:
+            recommendation = (
+                "Schedule condition monitoring and a preventive inspection."
+            )
+        else:
+            recommendation = "Continue routine monitoring and standard maintenance."
+        probability_percent = prediction.get("probability_percent")
+        predicted_value = prediction.get("predicted_value")
+        downtime = prediction.get("predicted_mttr_hrs")
+        writer.writerow([
+            _safe_csv_text(prediction.get("asset")),
+            _safe_csv_text(prediction.get("provider")),
+            _safe_csv_text(
+                prediction.get("component") or "Unclassified component"
+            ),
+            _safe_csv_text(prediction.get("date")),
+            probability_percent if probability_percent is not None else "Not available",
+            predicted_value if predicted_value is not None else "Not available",
+            downtime if downtime is not None else "Not available",
+            _safe_csv_text(recommendation),
+        ])
+    return response
+
+
+def _fill_missing_solar_scope_column(df, column, fallback):
+    if column not in df:
+        df[column] = fallback
+        return
+
+    missing = (
+        df[column].isna()
+        | (df[column].astype(str).str.strip() == "")
+    )
+    if missing.any():
+        df[column] = df[column].astype(object)
+        df.loc[missing, column] = fallback.loc[missing]
+
+
+def _breakdown_analysis(
+    request,
+    recurrence_only=False,
+    default_btype=None,
+    energy_type_override=None,
+):
     username = request.user.username.lower().strip()
-    energy_type = request.GET.get("energy_type", "wind").strip().lower()
+    if energy_type_override is not None:
+        energy_type = energy_type_override
+        request.session["selected_energy_type"] = energy_type
+    else:
+        energy_type = _selected_energy_type(request)
     if energy_type not in {"wind", "solar"}:
         return render(
             request,
@@ -6052,6 +6821,11 @@ def _breakdown_analysis(request, recurrence_only=False, default_btype=None):
         if recurrence_only
         else default_btype or request.GET.get("btype", "repetitive")
     )
+    selected_scope_filters = {
+        field: request.GET.get(field, "").strip()
+        for field in ("provider", "site", "state")
+    }
+    scope_filter_context = {"scope_filters": []}
     threshold_options = {
         option["value"]: option
         for option in EXTENDED_BREAKDOWN_THRESHOLDS
@@ -6066,12 +6840,15 @@ def _breakdown_analysis(request, recurrence_only=False, default_btype=None):
             "threshold_filter": threshold_filter,
             "threshold_display": threshold_options[threshold_filter]["display"],
         }
+    template_prefix = "solar_" if energy_type_override == "solar" else ""
     if btype == "predictive":
-        template_name = "predictive_analysis.html"
+        template_name = f"{template_prefix}predictive_analysis.html"
     elif btype == "prescriptive":
-        template_name = "prescriptive_analysis.html"
+        template_name = f"{template_prefix}prescriptive_analysis.html"
+    elif recurrence_only and energy_type_override == "solar":
+        template_name = "solar_recurrence_risk.html"
     else:
-        template_name = "breakdown_analysis.html"
+        template_name = f"{template_prefix}breakdown_analysis.html"
     table_name = None
 
     # -----------------------------------------------
@@ -6122,6 +6899,31 @@ def _breakdown_analysis(request, recurrence_only=False, default_btype=None):
             and table[:-len("_breakdowndata")].lower() in available_tables
         )
     cache_source_tables = sorted(set(cache_source_tables))
+    breakdown_cache_key = None
+    if btype in {"repetitive", "extended"}:
+        breakdown_cache_key = _breakdown_analysis_cache_key(
+            username,
+            cache_source_tables,
+            (
+                "breakdown-dashboard-v4-provider-table-source",
+                energy_type,
+                btype,
+                tuple(sorted(
+                    (key, tuple(values))
+                    for key, values in request.GET.lists()
+                )),
+            ),
+            "breakdown-dashboard",
+        )
+        cached_dashboard = cache.get(breakdown_cache_key)
+        if cached_dashboard is not None:
+            request.session["bd_alerts"] = cached_dashboard["all_alerts"]
+            return render(
+                request,
+                template_name,
+                cached_dashboard["context"],
+            )
+
     recurrence_cache_key = None
     recurrence_filter_fields = ("provider", "site", "state", "loc_no")
     selected_recurrence_filters = {
@@ -6133,6 +6935,7 @@ def _breakdown_analysis(request, recurrence_only=False, default_btype=None):
             username,
             cache_source_tables,
             selected_recurrence_filters,
+            energy_type=energy_type,
         )
         cached_context = cache.get(recurrence_cache_key)
         if cached_context is not None:
@@ -6157,10 +6960,34 @@ def _breakdown_analysis(request, recurrence_only=False, default_btype=None):
             cache_source_tables,
             regression_target,
             energy_type=energy_type,
-            analysis_variant=btype,
+            analysis_variant=(
+                f"{btype}:provider-table-source-v2:solar-visualizations-v1:"
+                "management-visualizations-v1:component-display-v1:"
+                "scope-filters-v1:dual-regression-v1:"
+                "prescriptive-visualizations-v1:provider-history-v1"
+                if energy_type == "solar"
+                else (
+                    f"{btype}:provider-table-source-v2:"
+                    "management-visualizations-v1:"
+                    "component-display-v1:scope-filters-v1:"
+                    "dual-regression-v1:"
+                    "prescriptive-visualizations-v1:provider-history-v1"
+                )
+            ),
+            selected_filters=selected_scope_filters,
         )
         cached_analysis = cache.get(predictive_cache_key)
         if cached_analysis is not None:
+            if btype == "predictive" and request.GET.get("download") == "csv":
+                return _predictive_analysis_csv_response(
+                    cached_analysis,
+                    energy_type,
+                )
+            if btype == "prescriptive" and request.GET.get("download") == "csv":
+                return _prescriptive_analysis_csv_response(
+                    cached_analysis,
+                    energy_type,
+                )
             return render(request, template_name, {
                 **cached_analysis,
                 "dynamic_table": table_name,
@@ -6203,12 +7030,21 @@ def _breakdown_analysis(request, recurrence_only=False, default_btype=None):
         "sub_asset_id": ("sub_asset_id", "asset_sub_id"),
         "capacity_weighted_hrs": ("capacity_weighted_hrs",),
         "actual_equipment_hrs": ("actual_equipment_hrs",),
+        "weather_condition": ("weather_condition", "weather", "irradiance"),
+        "start_date": ("start_date", "outage_start_date"),
+        "end_date": ("end_date", "outage_end_date"),
+        "raw_remark": ("raw_remark", "breakdown_remarks", "remarks"),
         "duration_hrs": (
             "duration_hrs", "duration_hours", "breakdown_hours", "duration",
             "hours", "lhrs", "loss_hours", "loss_hrs",
         ),
         "start_time": ("start_time", "breakdown_start", "start_datetime"),
         "end_time": ("end_time", "breakdown_end", "end_datetime"),
+        "last_replacement_date": (
+            "last_replacement_date",
+            "replacement_date",
+            "component_replacement_date",
+        ),
     }
 
     table_frames = []
@@ -6232,6 +7068,15 @@ def _breakdown_analysis(request, recurrence_only=False, default_btype=None):
             })
         if not table_df.empty:
             table_df["source_table"] = source_table
+            table_provider = _breakdown_provider_from_table(
+                source_table,
+                username,
+                energy_type,
+            )
+            if table_provider:
+                table_df["provider"] = table_provider
+            elif "provider" not in table_df:
+                table_df["provider"] = pd.NA
             table_frames.append(table_df)
 
     if not table_frames:
@@ -6252,16 +7097,20 @@ def _breakdown_analysis(request, recurrence_only=False, default_btype=None):
         durations = pd.Series(float("nan"), index=df.index)
     durations = pd.to_numeric(durations, errors="coerce")
     if "start_time" in df and "end_time" in df:
-        derived_durations = pd.Series(
-            [
+        needs_derived_duration = durations.isna() | (durations <= 0)
+        if needs_derived_duration.any():
+            derived_durations = pd.Series(float("nan"), index=df.index)
+            derived_durations.loc[needs_derived_duration] = [
                 _duration_hours_from_bounds(start, end)
-                for start, end in zip(df["start_time"], df["end_time"])
-            ],
-            index=df.index,
-        )
-        durations = durations.where(
-            durations.notna() & (durations > 0), derived_durations
-        )
+                for start, end in zip(
+                    df.loc[needs_derived_duration, "start_time"],
+                    df.loc[needs_derived_duration, "end_time"],
+                )
+            ]
+            durations = durations.where(
+                ~needs_derived_duration,
+                derived_durations,
+            )
     if (
         btype == "extended"
         and threshold_options[threshold_filter]["minimum_duration_hours"]
@@ -6287,34 +7136,34 @@ def _breakdown_analysis(request, recurrence_only=False, default_btype=None):
             ].map(_duration_hours_until_now)
     df["duration_hours"] = pd.to_numeric(durations, errors="coerce")
     solar_summary = None
+    solar_source_events = None
     if energy_type == "solar":
-        if "parent_site" not in df:
-            df["parent_site"] = (
-                df["site"] if "site" in df else df["loc_no"]
-            )
-        else:
-            parent_missing = (
-                df["parent_site"].isna()
-                | (df["parent_site"].astype(str).str.strip() == "")
-            )
-            parent_fallback = (
-                df["site"] if "site" in df else df["loc_no"]
-            )
-            df.loc[parent_missing, "parent_site"] = parent_fallback.loc[
-                parent_missing
-            ]
-        if "sub_asset_id" not in df:
-            df["sub_asset_id"] = df["loc_no"]
-        else:
-            sub_asset_missing = (
-                df["sub_asset_id"].isna()
-                | (df["sub_asset_id"].astype(str).str.strip() == "")
-            )
-            df.loc[sub_asset_missing, "sub_asset_id"] = df.loc[
-                sub_asset_missing, "loc_no"
-            ]
+        parent_fallback = df["site"] if "site" in df else df["loc_no"]
+        _fill_missing_solar_scope_column(
+            df,
+            "parent_site",
+            parent_fallback,
+        )
+        _fill_missing_solar_scope_column(df, "sub_asset_id", df["loc_no"])
         df["loc_no"] = df["sub_asset_id"]
         df["site"] = df["parent_site"]
+        provider_options = [
+            _breakdown_provider_from_table(
+                source_table,
+                username,
+                energy_type,
+            )
+            for source_table in analysis_tables
+        ]
+        scope_filter_context = {
+            "scope_filters": _build_analysis_scope_filters(
+                df,
+                selected_scope_filters,
+                provider_options=provider_options,
+            ),
+        }
+        if btype != "recurrence":
+            df = _apply_analysis_scope_filters(df, selected_scope_filters)
         if "capacity_weighted_hrs" not in df:
             df["capacity_weighted_hrs"] = df["duration_hours"]
         else:
@@ -6330,6 +7179,7 @@ def _breakdown_analysis(request, recurrence_only=False, default_btype=None):
                 errors="coerce",
             ).fillna(df["capacity_weighted_hrs"])
         df["duration_hours"] = df["actual_equipment_hrs"]
+        solar_source_events = df.copy()
         df = build_solar_breakdown_episodes(df)
         generation_history = _load_solar_generation_history(
             analysis_tables,
@@ -6338,9 +7188,33 @@ def _breakdown_analysis(request, recurrence_only=False, default_btype=None):
         df = calculate_solar_financial_exposure(df, generation_history)
         df = analyze_recurrence_risk(df)
         solar_summary = summarize_solar_episodes(df)
+    else:
+        provider_options = [
+            _breakdown_provider_from_table(
+                source_table,
+                username,
+                energy_type,
+            )
+            for source_table in analysis_tables
+        ]
+        scope_filter_context = {
+            "scope_filters": _build_analysis_scope_filters(
+                df,
+                selected_scope_filters,
+                provider_options=provider_options,
+            ),
+        }
+        if btype != "recurrence":
+            df = _apply_analysis_scope_filters(df, selected_scope_filters)
+
+    if energy_type == "wind" and btype == "extended":
+        df = build_consecutive_breakdown_episodes(df)
 
     if btype in {"predictive", "prescriptive"}:
+        if btype == "predictive":
+            df = _attach_predictive_component_names(df, energy_type)
         analysis = analyze_predictive_failures(df, regression_target)
+        analysis.update(scope_filter_context)
         work_orders = []
         if energy_type == "solar" and btype == "prescriptive":
             work_orders = build_solar_prescriptions(df, analysis["predictions"])
@@ -6359,8 +7233,28 @@ def _breakdown_analysis(request, recurrence_only=False, default_btype=None):
                         "last_event_date": work_order["last_event_date"],
                     },
                 )
+        solar_visualizations = None
+        if energy_type == "solar":
+            solar_visualizations = build_solar_visualization_context(
+                solar_source_events,
+                df,
+                predictions=analysis.get("predictions", []),
+                work_orders=work_orders,
+            )
+            analysis["solar_visualizations"] = solar_visualizations
+        if btype == "prescriptive":
+            analysis["prescriptive_visualizations"] = (
+                build_prescriptive_visualizations(
+                    analysis.get("predictions", [])
+                )
+            )
         analysis["work_orders"] = work_orders
-        cache.set(predictive_cache_key, analysis, timeout=300)
+        analysis["solar_summary"] = solar_summary
+        cache.set(predictive_cache_key, analysis, timeout=900)
+        if btype == "predictive" and request.GET.get("download") == "csv":
+            return _predictive_analysis_csv_response(analysis, energy_type)
+        if btype == "prescriptive" and request.GET.get("download") == "csv":
+            return _prescriptive_analysis_csv_response(analysis, energy_type)
         return render(request, template_name, {
             **analysis,
             "dynamic_table": table_name,
@@ -6369,6 +7263,12 @@ def _breakdown_analysis(request, recurrence_only=False, default_btype=None):
             "btype": btype,
             "energy_type": energy_type,
             "solar_summary": solar_summary,
+            **scope_filter_context,
+            **(
+                {"solar_visualizations": solar_visualizations}
+                if solar_visualizations is not None
+                else {}
+            ),
         })
 
     if btype == "recurrence":
@@ -6457,34 +7357,75 @@ def _breakdown_analysis(request, recurrence_only=False, default_btype=None):
     if btype != "recurrence" and date_from:
         parsed_date_from = pd.to_datetime(date_from, errors="coerce")
         if pd.isna(parsed_date_from):
-            return render(request, "breakdown_analysis.html", {
+            return render(request, template_name, {
                 "alerts": [],
                 "chart_data": {},
                 "error_msg": "The start date filter is invalid.",
                 "btype": btype,
                 "energy_type": energy_type,
+                **scope_filter_context,
                 **threshold_context,
             })
-        df = df[df["gen_date"] >= parsed_date_from.normalize()]
+        if btype == "extended" and "episode_end_date" in df:
+            df = df[
+                df["episode_end_date"] >= parsed_date_from.normalize()
+            ]
+        else:
+            df = df[df["gen_date"] >= parsed_date_from.normalize()]
 
     if btype != "recurrence" and date_to:
         parsed_date_to = pd.to_datetime(date_to, errors="coerce")
         if pd.isna(parsed_date_to):
-            return render(request, "breakdown_analysis.html", {
+            return render(request, template_name, {
                 "alerts": [],
                 "chart_data": {},
                 "error_msg": "The end date filter is invalid.",
                 "btype": btype,
                 "energy_type": energy_type,
+                **scope_filter_context,
                 **threshold_context,
             })
         df = df[df["gen_date"] < parsed_date_to.normalize() + pd.Timedelta(days=1)]
 
     if energy_type == "solar":
         solar_summary = summarize_solar_episodes(df)
+        solar_events_for_visualizations = solar_source_events.copy()
+        if btype == "recurrence":
+            solar_events_for_visualizations = filter_recurrence_events(
+                solar_events_for_visualizations,
+                selected_recurrence_filters,
+            )
+        else:
+            if wtg_filter:
+                solar_events_for_visualizations = (
+                    solar_events_for_visualizations[
+                        solar_events_for_visualizations["loc_no"].astype(str)
+                        == wtg_filter
+                    ]
+                )
+            if date_from:
+                solar_events_for_visualizations = (
+                    solar_events_for_visualizations[
+                        solar_events_for_visualizations["gen_date"]
+                        >= parsed_date_from.normalize()
+                    ]
+                )
+            if date_to:
+                solar_events_for_visualizations = (
+                    solar_events_for_visualizations[
+                        solar_events_for_visualizations["gen_date"]
+                        < parsed_date_to.normalize() + pd.Timedelta(days=1)
+                    ]
+                )
+        solar_visualizations = build_solar_visualization_context(
+            solar_events_for_visualizations,
+            df,
+        )
+    else:
+        solar_visualizations = None
 
     if df.empty:
-        return render(request, "breakdown_analysis.html", {
+        return render(request, template_name, {
             "alerts": [],
             "chart_data": {},
             "error_msg": "No data for selected filters.",
@@ -6515,6 +7456,12 @@ def _breakdown_analysis(request, recurrence_only=False, default_btype=None):
                 else None
             ),
             "solar_summary": solar_summary,
+            **scope_filter_context,
+            **(
+                {"solar_visualizations": solar_visualizations}
+                if solar_visualizations is not None
+                else {}
+            ),
             **threshold_context,
         })
 
@@ -6641,9 +7588,14 @@ def _breakdown_analysis(request, recurrence_only=False, default_btype=None):
             ),
             "energy_type": energy_type,
             "solar_summary": solar_summary,
+            **(
+                {"solar_visualizations": solar_visualizations}
+                if solar_visualizations is not None
+                else {}
+            ),
         }
         cache.set(recurrence_cache_key, recurrence_context, timeout=300)
-        return render(request, "breakdown_analysis.html", recurrence_context)
+        return render(request, template_name, recurrence_context)
 
     if btype == "extended":
         threshold_option = threshold_options[threshold_filter]
@@ -6654,6 +7606,10 @@ def _breakdown_analysis(request, recurrence_only=False, default_btype=None):
                 "minimum_duration_hours"
             ],
             threshold_label=threshold_option["label"],
+        )
+        management_visuals = _build_breakdown_management_visuals(
+            alerts,
+            btype,
         )
         chart_data = {}
         for alert in alerts:
@@ -6671,7 +7627,7 @@ def _breakdown_analysis(request, recurrence_only=False, default_btype=None):
         page_alerts, alert_page_obj, alert_page_query = (
             _paginate_breakdown_alerts(request, alerts)
         )
-        return render(request, "breakdown_analysis.html", {
+        dashboard_context = {
             "alerts": page_alerts,
             "alert_page_obj": alert_page_obj,
             "alert_page_query": alert_page_query,
@@ -6691,8 +7647,21 @@ def _breakdown_analysis(request, recurrence_only=False, default_btype=None):
             "btype": btype,
             "energy_type": energy_type,
             "solar_summary": solar_summary,
+            **scope_filter_context,
+            **management_visuals,
+            **(
+                {"solar_visualizations": solar_visualizations}
+                if solar_visualizations is not None
+                else {}
+            ),
             **threshold_context,
-        })
+        }
+        cache.set(
+            breakdown_cache_key,
+            {"context": dashboard_context, "all_alerts": alerts},
+            timeout=30 if btype == "extended" else 300,
+        )
+        return render(request, template_name, dashboard_context)
 
     # -----------------------------------------------
     # 7️⃣ REPETITIVE BREAKDOWN MODE (NORMAL ML MODEL)
@@ -6703,6 +7672,11 @@ def _breakdown_analysis(request, recurrence_only=False, default_btype=None):
 
     if severity_filter:
         alerts = [a for a in alerts if a["severity"] == severity_filter]
+
+    management_visuals = _build_breakdown_management_visuals(
+        alerts,
+        btype,
+    )
 
     # Chart + KPIs
     chart_data = {}
@@ -6726,7 +7700,7 @@ def _breakdown_analysis(request, recurrence_only=False, default_btype=None):
     page_alerts, alert_page_obj, alert_page_query = (
         _paginate_breakdown_alerts(request, alerts)
     )
-    return render(request, "breakdown_analysis.html", {
+    dashboard_context = {
         "alerts": page_alerts,
         "alert_page_obj": alert_page_obj,
         "alert_page_query": alert_page_query,
@@ -6750,7 +7724,20 @@ def _breakdown_analysis(request, recurrence_only=False, default_btype=None):
         "btype": btype,
         "energy_type": energy_type,
         "solar_summary": solar_summary,
-    })
+        **scope_filter_context,
+        **management_visuals,
+        **(
+            {"solar_visualizations": solar_visualizations}
+            if solar_visualizations is not None
+            else {}
+        ),
+    }
+    cache.set(
+        breakdown_cache_key,
+        {"context": dashboard_context, "all_alerts": alerts},
+        timeout=300,
+    )
+    return render(request, template_name, dashboard_context)
 
 
 

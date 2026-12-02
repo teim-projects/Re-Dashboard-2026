@@ -1,4 +1,6 @@
 import json
+import warnings
+from datetime import date
 import pandas as pd
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -7,18 +9,28 @@ from django.test import SimpleTestCase
 from django.contrib.auth.models import AnonymousUser, User
 from django.http import Http404
 from django.test import RequestFactory
+from django.template.loader import render_to_string
 
 from customer_dashboard.views import (
+    _build_breakdown_management_visuals,
     _build_breakdown_hours_dashboard_data,
     _breakdown_analysis,
+    _breakdown_provider_from_table,
     _canonical_overall_breakdown_context,
     _breakdown_column,
+    _build_analysis_scope_filters,
     _duration_hours_from_bounds,
     _duration_hours_until_now,
+    _fill_missing_solar_scope_column,
     _latest_breakdown_table,
     _paginate_breakdown_alerts,
+    _apply_analysis_scope_filters,
     _predictive_analysis_cache_key,
+    _attach_predictive_component_names,
+    _prescriptive_analysis_csv_response,
+    _predictive_analysis_csv_response,
     _recurrence_analysis_cache_key,
+    _selected_energy_type,
     _user_breakdown_tables,
     _user_breakdown_tables_for_energy_type,
     _user_wind_breakdown_tables,
@@ -28,16 +40,21 @@ from customer_dashboard.views import (
 from customer_dashboard.ml_utils import (
     BreakdownMLAnalyzer,
     _window_tfidf_similarities,
+    build_consecutive_breakdown_episodes,
     detect_extended_breakdowns,
 )
 from customer_dashboard.predictive_analysis import (
     analyze_predictive_failures,
+    build_prescriptive_visualizations,
+    build_predictive_visualizations,
     build_predictive_training_data,
 )
 from customer_dashboard.solar_analysis import (
     build_solar_breakdown_episodes,
     build_solar_prescriptions,
+    build_solar_visualization_context,
     calculate_solar_financial_exposure,
+    summarize_solar_episodes,
 )
 from customer_dashboard.recurrence_risk import (
     analyze_recurrence_risk,
@@ -75,6 +92,62 @@ class BreakdownClassificationResultsAccessTests(SimpleTestCase):
 
 
 class BreakdownTableSelectionTests(SimpleTestCase):
+    def test_selected_energy_session_is_authoritative_for_breakdown_context(self):
+        query_request = RequestFactory().get(
+            "/customer/breakdown_analysis",
+            {"energy_type": "solar"},
+        )
+        query_request.session = {"selected_energy_type": "wind"}
+        session_request = RequestFactory().get("/customer/breakdown_analysis")
+        session_request.session = {"selected_energy_type": "solar"}
+        query_only_request = RequestFactory().get(
+            "/customer/breakdown_analysis",
+            {"energy_type": "solar"},
+        )
+
+        self.assertEqual(_selected_energy_type(query_request), "wind")
+        self.assertEqual(query_request.session["selected_energy_type"], "wind")
+        self.assertEqual(_selected_energy_type(session_request), "solar")
+        self.assertEqual(_selected_energy_type(query_only_request), "solar")
+
+    def test_solar_analysis_variants_use_independent_templates_and_override_wind_session(self):
+        cases = (
+            (False, None, "solar_breakdown_analysis.html"),
+            (True, None, "solar_recurrence_risk.html"),
+            (False, "predictive", "solar_predictive_analysis.html"),
+            (False, "prescriptive", "solar_prescriptive_analysis.html"),
+        )
+
+        for recurrence_only, default_btype, expected_template in cases:
+            with self.subTest(template=expected_template):
+                request = RequestFactory().get("/solar-analysis/")
+                request.user = SimpleNamespace(username="test_user")
+                request.session = {"selected_energy_type": "wind"}
+                cursor_context = MagicMock()
+                cursor_context.__enter__.return_value.fetchall.return_value = []
+                response = object()
+
+                with patch(
+                    "customer_dashboard.views.connection",
+                    SimpleNamespace(
+                        cursor=MagicMock(return_value=cursor_context),
+                    ),
+                ), patch(
+                    "customer_dashboard.views.render",
+                    return_value=response,
+                ) as render:
+                    result = _breakdown_analysis(
+                        request,
+                        recurrence_only=recurrence_only,
+                        default_btype=default_btype,
+                        energy_type_override="solar",
+                    )
+
+                self.assertIs(result, response)
+                self.assertEqual(render.call_args.args[1], expected_template)
+                self.assertEqual(render.call_args.args[2]["energy_type"], "solar")
+                self.assertEqual(request.session["selected_energy_type"], "solar")
+
     def test_selects_breakdown_tables_for_all_providers_of_only_the_user(self):
         table_names = [
             "test_user_provider_a_wind_breakdowndata",
@@ -136,16 +209,224 @@ class BreakdownAlertPaginationTests(SimpleTestCase):
                 "alert_page": "3",
             },
         )
+        request.resolver_match = SimpleNamespace(url_name="breakdown_analysis")
         alerts = [{"date": f"event-{index}"} for index in range(123)]
 
         page_alerts, page_obj, query = _paginate_breakdown_alerts(request, alerts)
 
-        self.assertEqual(len(page_alerts), 23)
+        self.assertEqual(len(page_alerts), 10)
         self.assertEqual(page_obj.number, 3)
-        self.assertEqual(page_alerts[0]["date"], "event-100")
+        self.assertEqual(page_alerts[0]["date"], "event-20")
         self.assertIn("btype=extended", query)
         self.assertIn("threshold=1_week", query)
         self.assertNotIn("alert_page", query)
+
+        for template_name in (
+            "breakdown_analysis.html",
+            "solar_breakdown_analysis.html",
+        ):
+            rendered = render_to_string(
+                template_name,
+                {
+                    "request": request,
+                    "btype": "extended",
+                    "energy_type": "wind",
+                    "alerts": page_alerts,
+                    "alert_page_obj": page_obj,
+                    "alert_page_query": query,
+                    "threshold_options": [],
+                    "threshold_display": "1 Week",
+                },
+            )
+            self.assertIn("<th>Duration (h)</th>", rendered)
+            self.assertIn("<td>21</td>", rendered)
+            self.assertIn("alert_page=2", rendered)
+            self.assertIn("alert_page=4", rendered)
+            self.assertIn("Showing 21", rendered)
+
+        repetitive_request = RequestFactory().get(
+            "/customer/breakdown_analysis",
+            {"btype": "repetitive", "alert_page": "1"},
+        )
+        repetitive_request.resolver_match = SimpleNamespace(
+            url_name="breakdown_analysis"
+        )
+        repetitive_alerts = [
+            {
+                "machine": "WTG-1",
+                "provider_label": "OEM A",
+                "message": "Bearing failure repeated",
+                "date": f"2025-01-{index:02d}",
+                "previous_date": "2025-01-01",
+                "day_gap": index - 1,
+                "similarity": 0.9,
+                "severity": "High",
+            }
+            for index in range(1, 12)
+        ]
+        repetitive_page, repetitive_page_obj, repetitive_query = (
+            _paginate_breakdown_alerts(repetitive_request, repetitive_alerts)
+        )
+        repetitive_rendered = render_to_string(
+            "breakdown_analysis.html",
+            {
+                "request": repetitive_request,
+                "btype": "repetitive",
+                "energy_type": "wind",
+                "alerts": repetitive_page,
+                "alert_page_obj": repetitive_page_obj,
+                "alert_page_query": repetitive_query,
+            },
+        )
+        self.assertIn("<th>Breakdown details</th>", repetitive_rendered)
+        self.assertIn("<th>Severity</th>", repetitive_rendered)
+        self.assertIn("alert_page=2", repetitive_rendered)
+
+
+class BreakdownDashboardCacheTests(SimpleTestCase):
+    @patch("customer_dashboard.views._load_breakdown_analysis_table")
+    @patch("customer_dashboard.views._breakdown_analysis_cache_key")
+    @patch("customer_dashboard.views.cache.get")
+    @patch("customer_dashboard.views.render")
+    @patch("customer_dashboard.views._latest_breakdown_table")
+    def test_cached_repetitive_and_extended_pages_skip_data_loading(
+        self,
+        latest_table,
+        render,
+        cache_get,
+        cache_key,
+        load_table,
+    ):
+        table_name = "test_user_provider_wind_breakdowndata"
+        cursor_context = MagicMock()
+        cursor_context.__enter__.return_value.fetchall.return_value = [
+            (table_name,),
+        ]
+        latest_table.return_value = table_name
+        response = object()
+        render.return_value = response
+        cached_alerts = [{"machine": "WTG-1", "date": "2025-01-01"}]
+
+        for btype, query in (
+            ("repetitive", {"btype": "repetitive"}),
+            ("repetitive", {"btype": "repetitive", "from": "2025-01-01"}),
+            ("extended", {"btype": "extended", "threshold": "p90"}),
+        ):
+            with self.subTest(btype=btype):
+                context = {"alerts": cached_alerts, "btype": btype}
+                cache_get.return_value = {
+                    "context": context,
+                    "all_alerts": cached_alerts,
+                }
+                request = RequestFactory().get(
+                    "/customer/breakdown_analysis/",
+                    query,
+                )
+                request.user = SimpleNamespace(username="test_user")
+                request.session = {}
+
+                with patch(
+                    "customer_dashboard.views.connection",
+                    SimpleNamespace(
+                        cursor=MagicMock(return_value=cursor_context)
+                    ),
+                ):
+                    result = _breakdown_analysis(request)
+
+                self.assertIs(result, response)
+                self.assertEqual(request.session["bd_alerts"], cached_alerts)
+                self.assertEqual(render.call_args.args[2], context)
+
+        load_table.assert_not_called()
+        self.assertEqual(cache_get.call_count, 3)
+        variants = [
+            call.args[2]
+            for call in cache_key.call_args_list
+        ]
+        self.assertEqual(len(set(variants)), 3)
+
+
+class BreakdownManagementVisualsTests(SimpleTestCase):
+    def test_repetitive_overview_aggregates_months_components_and_severity(self):
+        visuals = _build_breakdown_management_visuals([
+            {
+                "machine": "WTG-1",
+                "date": "2025-01-03",
+                "severity": "Critical",
+                "day_gap": 2,
+                "standard_component": "Gearbox",
+            },
+            {
+                "machine": "WTG-1",
+                "date": "2025-02-04",
+                "severity": "High",
+                "day_gap": 4,
+                "rds_code": "MDK20",
+            },
+            {
+                "machine": "WTG-2",
+                "date": "invalid",
+                "severity": "Low",
+            },
+        ], "repetitive")
+
+        self.assertEqual(
+            visuals["management_monthly_data"],
+            [
+                {"label": "Jan 2025", "count": 1},
+                {"label": "Feb 2025", "count": 1},
+            ],
+        )
+        self.assertEqual(visuals["management_asset_data"][0]["label"], "WTG-1")
+        self.assertEqual(visuals["management_component_data"][0]["label"], "Gearbox")
+        self.assertEqual(
+            visuals["management_kpis"]["average_repeat_gap_days"],
+            3.0,
+        )
+        self.assertEqual(
+            [row["label"] for row in visuals["management_severity_data"]],
+            ["Critical", "High", "Low"],
+        )
+
+    def test_extended_overview_uses_recorded_alert_hours_and_duration_bands(self):
+        visuals = _build_breakdown_management_visuals([
+            {
+                "machine": "WTG-1",
+                "date": "2025-01-03",
+                "duration_hours": 24,
+                "component": "Gearbox",
+            },
+            {
+                "machine": "WTG-1",
+                "date": "2025-01-10",
+                "duration_hours": 168,
+                "component": "Gearbox",
+            },
+            {
+                "machine": "WTG-2",
+                "date": "2025-02-04",
+                "duration_hours": 800,
+                "component": "Pitch",
+            },
+        ], "extended")
+
+        self.assertEqual(
+            visuals["management_kpis"]["recorded_duration_hours"],
+            992.0,
+        )
+        self.assertEqual(
+            visuals["management_kpis"]["average_duration_hours"],
+            330.7,
+        )
+        self.assertEqual(visuals["management_asset_data"][0]["label"], "WTG-2")
+        self.assertEqual(
+            visuals["management_duration_data"],
+            [
+                {"label": "1-7 days", "count": 1},
+                {"label": "7-30 days", "count": 1},
+                {"label": "Over 30 days", "count": 1},
+            ],
+        )
 
 
 class BreakdownMLAnalyzerSchemaTests(SimpleTestCase):
@@ -270,6 +551,49 @@ class BreakdownMLAnalyzerSchemaTests(SimpleTestCase):
 
 
 class ExtendedBreakdownDetectionTests(SimpleTestCase):
+    def test_consecutive_same_reason_rows_are_one_episode_with_summed_hours(self):
+        events = pd.DataFrame([
+            {
+                "gen_date": f"2025-01-0{day}",
+                "loc_no": "WTG-1",
+                "provider": "OEM A",
+                "breakdown_remarks": reason,
+                "duration_hours": 24,
+            }
+            for day, reason in (
+                (1, "Generator bearing failure"),
+                (2, " GENERATOR   BEARING FAILURE "),
+                (3, "Generator bearing failure"),
+                (5, "Generator bearing failure"),
+                (6, "Generator cooling failure"),
+            )
+        ] + [{
+            "gen_date": "2025-01-02",
+            "loc_no": "WTG-2",
+            "provider": "OEM A",
+            "breakdown_remarks": "Generator bearing failure",
+            "duration_hours": 24,
+        }])
+
+        episodes = build_consecutive_breakdown_episodes(events)
+        combined = episodes[
+            (episodes["loc_no"] == "WTG-1")
+            & (episodes["gen_date"] == pd.Timestamp("2025-01-01"))
+        ].iloc[0]
+        self.assertEqual(combined["duration_hours"], 72)
+        self.assertEqual(combined["outage_days"], 3)
+        self.assertEqual(combined["episode_end_date"], pd.Timestamp("2025-01-03"))
+
+        alerts = detect_extended_breakdowns(
+            episodes[episodes["duration_hours"] >= 48],
+            minimum_duration_hours=48,
+            threshold_label="2 Days",
+        )
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]["duration_hours"], 72)
+        self.assertEqual(alerts[0]["date"], "2025-01-01")
+        self.assertEqual(alerts[0]["end_date"], "2025-01-03")
+
     def test_duration_filters_match_week_month_and_year_thresholds(self):
         history = pd.DataFrame([
             {
@@ -698,6 +1022,128 @@ class RecurrenceRiskAnalysisTests(SimpleTestCase):
 
 
 class PredictiveAnalysisTests(SimpleTestCase):
+    def test_prescriptive_visualizations_aggregate_actionable_prediction_data(self):
+        visualizations = build_prescriptive_visualizations([
+            {
+                "asset": "WTG-1",
+                "component": "Gearbox",
+                "provider": "OEM A",
+                "probability": 0.9,
+                "predicted_days_until_failure": 2,
+                "predicted_mttr_hrs": 36,
+            },
+            {
+                "asset": "WTG-2",
+                "component": "Generator",
+                "provider": "OEM A",
+                "probability": 0.55,
+                "predicted_days_until_failure": 12,
+                "predicted_mttr_hrs": 4,
+            },
+            {
+                "asset": "WTG-3",
+                "component": "Inverter",
+                "provider": "OEM B",
+                "probability": 0.2,
+                "predicted_days_until_failure": 50,
+                "predicted_mttr_hrs": 3,
+            },
+            {
+                "asset": "WTG-4",
+                "provider": "OEM B",
+                "probability": None,
+            },
+        ])
+
+        self.assertEqual(len(visualizations["urgency_matrix"]["points"]), 3)
+        self.assertEqual(
+            visualizations["urgency_matrix"]["points"][0]["tier"],
+            "High",
+        )
+        self.assertEqual(
+            visualizations["provider_workload"]["labels"],
+            ["OEM A", "OEM B"],
+        )
+        self.assertEqual(
+            [dataset["data"] for dataset in visualizations["provider_workload"]["datasets"]],
+            [[1, 0], [1, 0], [0, 1], [0, 1]],
+        )
+        self.assertEqual(
+            visualizations["downtime_exposure"]["values"],
+            [34.6, 0.6],
+        )
+        self.assertFalse(
+            visualizations["downtime_exposure"]["effort_data_available"]
+        )
+        self.assertEqual(
+            {action["label"]: action["count"] for action in visualizations["action_breakdown"]},
+            {
+                "Immediate inspection": 1,
+                "Manual review": 1,
+                "Preventive inspection": 1,
+                "Routine monitoring": 1,
+            },
+        )
+
+    def test_management_visualizations_aggregate_risk_and_quarter_run_rate(self):
+        visualizations = build_predictive_visualizations([
+            {
+                "probability": 0.8,
+                "subsystem": "Gearbox",
+                "site": "North",
+                "predicted_mttr_hrs": 10,
+            },
+            {
+                "probability": 0.6,
+                "subsystem": "Gearbox",
+                "site": "North",
+                "predicted_mttr_hrs": 5,
+            },
+            {
+                "probability": 0.2,
+                "subsystem": "Generator",
+                "site": "South",
+                "predicted_mttr_hrs": 20,
+            },
+        ], today=date(2026, 11, 30))
+
+        self.assertEqual(
+            [tier["count"] for tier in visualizations["risk_distribution"]],
+            [1, 1, 1],
+        )
+        self.assertEqual(
+            visualizations["subsystem_ranking"],
+            [
+                {"label": "Gearbox", "expected_failures": 1.4},
+                {"label": "Generator", "expected_failures": 0.2},
+            ],
+        )
+        self.assertEqual(
+            [site["site"] for site in visualizations["site_heatmap"]],
+            ["North", "South"],
+        )
+        self.assertEqual(
+            visualizations["downtime_timeline"]["labels"],
+            ["November 2026", "December 2026", "January 2027"],
+        )
+        self.assertEqual(
+            visualizations["downtime_timeline"]["values"],
+            [15.0, 15.0, 15.0],
+        )
+
+    def test_downtime_chart_is_unavailable_without_scored_probability(self):
+        visualizations = build_predictive_visualizations([
+            {
+                "probability": None,
+                "subsystem": "Gearbox",
+                "site": "North",
+                "predicted_mttr_hrs": 10,
+            },
+        ], today=date(2026, 11, 30))
+
+        self.assertFalse(visualizations["downtime_timeline"]["available"])
+        self.assertEqual(visualizations["downtime_timeline"]["values"], [])
+
     def test_training_labels_are_component_specific_and_use_inclusive_30_day_limit(self):
         events = pd.DataFrame([
             {
@@ -730,6 +1176,146 @@ class PredictiveAnalysisTests(SimpleTestCase):
         )
         self.assertEqual(len(training_data["current_states"]), 3)
 
+    def test_component_display_prefers_taxonomy_names_over_rds_codes(self):
+        events = pd.DataFrame([{
+            "loc_no": "WTG-1",
+            "rds_code": "MDK20",
+            "standard_component": "Unmapped Remark",
+            "system_name": "Drivetrain",
+            "gen_date": "2025-01-01",
+        }])
+
+        training_data = build_predictive_training_data(events)
+
+        self.assertEqual(
+            training_data["current_states"][0]["component"],
+            "Drivetrain",
+        )
+        self.assertEqual(
+            training_data["current_states"][0]["subsystem"],
+            "Drivetrain",
+        )
+
+    def test_component_names_are_filled_from_energy_type_catalog(self):
+        events = pd.DataFrame([{
+            "rds_code": "MDK20",
+            "standard_component": "Unmapped Remark",
+            "subsystem_name": "Unknown",
+            "system_name": None,
+        }])
+        catalog_query = MagicMock()
+        catalog_query.values_list.return_value = [
+            ("MDK20", "Gearbox", "Drivetrain", "Main Bearing"),
+        ]
+
+        with patch(
+            "accounts.models.RDSCatalog.objects.filter",
+            return_value=catalog_query,
+        ) as catalog_filter:
+            named_events = _attach_predictive_component_names(events, "wind")
+
+        self.assertEqual(named_events.loc[0, "standard_component"], "Main Bearing")
+        self.assertEqual(named_events.loc[0, "subsystem_name"], "Gearbox")
+        catalog_filter.assert_called_once_with(
+            energy_type="wind",
+            rds_code__in=["MDK20"],
+        )
+
+    def test_predictive_csv_exports_names_without_rds_codes(self):
+        response = _predictive_analysis_csv_response({
+            "regression_label": "Expected time to next failure",
+            "regression_unit": "days",
+            "predictions": [{
+                "asset": "WTG-1",
+                "provider": "OEM A",
+                "site": "North",
+                "component": "Main Bearing",
+                "date": "2025-01-01",
+                "failures_last_90d": 3,
+                "probability_percent": 82.4,
+                "predicted_value": 18.5,
+                "rds_code": "MDK20",
+            }],
+        }, "wind")
+        content = response.content.decode("utf-8-sig")
+
+        self.assertIn("Component / system", content)
+        self.assertIn("Main Bearing", content)
+        self.assertNotIn("MDK20", content)
+        self.assertEqual(
+            response["Content-Disposition"],
+            'attachment; filename="predictive_analysis_wind.csv"',
+        )
+
+    def test_prescriptive_csv_exports_component_names_and_actions(self):
+        response = _prescriptive_analysis_csv_response({
+            "regression_label": "Expected time to next failure",
+            "regression_unit": "days",
+            "high_risk_threshold": 0.7,
+            "predictions": [{
+                "asset": "WTG-1",
+                "provider": "OEM A",
+                "component": "Main Bearing",
+                "date": "2025-01-01",
+                "probability": 0.82,
+                "probability_percent": 82.0,
+                "predicted_value": 18.5,
+                "predicted_mttr_hrs": 7.25,
+                "rds_code": "MDK20",
+            }],
+        }, "wind")
+        content = response.content.decode("utf-8-sig")
+
+        self.assertIn("Component", content)
+        self.assertIn("Main Bearing", content)
+        self.assertIn("Prioritize inspection and prepare corrective maintenance.", content)
+        self.assertNotIn("MDK20", content)
+        self.assertEqual(
+            response["Content-Disposition"],
+            'attachment; filename="prescriptive_analysis_wind.csv"',
+        )
+
+    def test_predictive_csv_download_works_from_cached_results(self):
+        table_name = "test_user_provider_wind_breakdowndata"
+        cursor_context = MagicMock()
+        cursor_context.__enter__.return_value.fetchall.return_value = [(table_name,)]
+        cached_analysis = {
+            "predictions": [{
+                "asset": "WTG-1",
+                "component": "Gearbox",
+                "probability_percent": 75.0,
+            }],
+            "regression_label": "Expected time to next failure",
+            "regression_unit": "days",
+        }
+        request = RequestFactory().get(
+            "/predictive-analysis/",
+            {"target": "next_tbf_days", "download": "csv"},
+        )
+        request.user = SimpleNamespace(username="test_user")
+        request.session = {}
+
+        with patch(
+            "customer_dashboard.views.connection",
+            SimpleNamespace(cursor=MagicMock(return_value=cursor_context)),
+        ), patch(
+            "customer_dashboard.views._latest_breakdown_table",
+            return_value=table_name,
+        ), patch(
+            "customer_dashboard.views._predictive_analysis_cache_key",
+            return_value="cached-analysis-key",
+        ), patch(
+            "customer_dashboard.views.cache.get",
+            return_value=cached_analysis,
+        ), patch(
+            "customer_dashboard.views._load_breakdown_analysis_table",
+        ) as load_table:
+            response = _breakdown_analysis(request, default_btype="predictive")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("Gearbox", response.content.decode("utf-8-sig"))
+        load_table.assert_not_called()
+
     def test_xgboost_models_score_latest_component_states(self):
         events = []
         for asset_number in range(1, 5):
@@ -758,14 +1344,25 @@ class PredictiveAnalysisTests(SimpleTestCase):
                 for prediction in result["predictions"]
             ),
         )
-        self.assertEqual(result["management_kpis"][3]["value"], "4 / 4")
+        self.assertEqual(
+            result["management_kpis"][3]["label"],
+            "3+ failures in 90 days",
+        )
+        self.assertEqual(
+            result["management_kpis"][3]["value"],
+            sum(
+                prediction["failures_last_90d"] >= 3
+                for prediction in result["predictions"]
+            ),
+        )
         self.assertTrue(all(
             0 <= prediction["probability"] <= 1
             and prediction["predicted_value"] >= 0
+            and prediction["predicted_days_until_failure"] >= 0
             for prediction in result["predictions"]
         ))
 
-    def test_predictions_include_provider_from_latest_component_event(self):
+    def test_predictions_keep_same_component_separate_across_providers(self):
         events = pd.DataFrame([
             {
                 "loc_no": "WTG-1",
@@ -783,11 +1380,37 @@ class PredictiveAnalysisTests(SimpleTestCase):
 
         result = analyze_predictive_failures(events)
 
-        self.assertEqual(len(result["predictions"]), 1)
-        self.assertEqual(result["predictions"][0]["provider"], "OEM B")
+        self.assertEqual(
+            {prediction["provider"] for prediction in result["predictions"]},
+            {"OEM A", "OEM B"},
+        )
 
 
 class SolarBreakdownAnalysisTests(SimpleTestCase):
+    def test_missing_scope_fallbacks_accept_object_values_without_dtype_warning(self):
+        events = pd.DataFrame({
+            "parent_site": pd.Series([float("nan")], dtype="float64"),
+            "site": [None],
+            "sub_asset_id": pd.Series([float("nan")], dtype="float64"),
+            "loc_no": ["Z-17_INV-01"],
+        })
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            _fill_missing_solar_scope_column(
+                events,
+                "parent_site",
+                events["site"],
+            )
+            _fill_missing_solar_scope_column(
+                events,
+                "sub_asset_id",
+                events["loc_no"],
+            )
+
+        self.assertIsNone(events.loc[0, "parent_site"])
+        self.assertEqual(events.loc[0, "sub_asset_id"], "Z-17_INV-01")
+
     def test_collapses_consecutive_faults_and_upgrades_long_unscheduled_episode(self):
         events = pd.DataFrame([
             {
@@ -839,6 +1462,72 @@ class SolarBreakdownAnalysisTests(SimpleTestCase):
         self.assertEqual(episodes.loc[0, "actual_equipment_hrs"], 12.0)
         self.assertEqual(episodes.loc[0, "event_category"], "FORCED_MAJOR")
         self.assertEqual(episodes.loc[1, "outage_days"], 1)
+
+    def test_explicit_multiday_episode_span_preserves_allocated_duration(self):
+        events = pd.DataFrame([{
+            "gen_date": "2024-07-01",
+            "start_date": "2024-07-01",
+            "end_date": "2024-07-03",
+            "sub_asset_id": "Z-17_INV-01",
+            "loc_no": "Z-17_INV-01",
+            "rds_code": "MSA11",
+            "event_category": "UNSCHEDULED",
+            "breakdown_remarks": "IGBT driver board failure",
+            "capacity_weighted_hrs": 3.25,
+            "actual_equipment_hrs": 13.0,
+        }])
+
+        episode = build_solar_breakdown_episodes(events).iloc[0]
+
+        self.assertEqual(episode["outage_days"], 3)
+        self.assertEqual(episode["start_date"].isoformat(), "2024-07-01")
+        self.assertEqual(episode["end_date"].isoformat(), "2024-07-03")
+        self.assertAlmostEqual(
+            sum(day["hours"] for day in episode["daily_capacity_hours"]),
+            3.25,
+        )
+        self.assertAlmostEqual(
+            sum(day["hours"] for day in episode["daily_actual_hours"]),
+            13.0,
+        )
+        self.assertEqual(episode["event_category"], "FORCED_MAJOR")
+
+    def test_solar_pages_render_distinct_visualization_sections(self):
+        empty = pd.DataFrame()
+        visualizations = build_solar_visualization_context(empty, empty)
+        summary = summarize_solar_episodes(empty)
+        expected_sections = {
+            "repetitive": ("Solar breakdown details", 4),
+            "recurrence": ("Solar repeat breakdowns and weather", 2),
+            "predictive": ("Solar component health and breakdown risk", 2),
+            "prescriptive": ("Prioritized solar maintenance tasks", 1),
+        }
+
+        for btype, (expected_section, chart_count) in expected_sections.items():
+            with self.subTest(btype=btype):
+                rendered = render_to_string(
+                    "solar_analysis_summary.html",
+                    {
+                        "energy_type": "solar",
+                        "btype": btype,
+                        "solar_summary": summary,
+                        "solar_visualizations": visualizations,
+                    },
+                )
+                self.assertIn(expected_section, rendered)
+                self.assertEqual(
+                    rendered.count('class="solar-chart-frame'),
+                    chart_count,
+                )
+                self.assertIn("animation: false", rendered)
+                self.assertNotIn(
+                    "element.parentElement.style.minHeight",
+                    rendered,
+                )
+                self.assertEqual(
+                    "Solar breakdown summary" in rendered,
+                    btype == "repetitive",
+                )
 
     def test_irradiance_adjusted_loss_and_forced_major_penalty(self):
         events = pd.DataFrame([{
@@ -966,6 +1655,7 @@ class SolarBreakdownAnalysisTests(SimpleTestCase):
         self.assertEqual(work_orders[0]["risk_index"], 69)
         self.assertIn("IGBT", work_orders[0]["recommendation"])
         self.assertEqual(work_orders[0]["last_event_date"], pd.Timestamp("2024-05-06").date())
+        self.assertEqual(work_orders[0]["target_sla"], "7 days")
 
 
 class SolarDashboardPipelineIntegrationTests(SimpleTestCase):
@@ -975,7 +1665,7 @@ class SolarDashboardPipelineIntegrationTests(SimpleTestCase):
         breakdown_rows = pd.DataFrame([{
             "gen_date": "2024-05-06",
             "loc_no": "Z-17_INV-01",
-            "breakdown_remarks": "Inverter-01 IGBT failure",
+            "breakdown_remarks": "Inverter-01 IGBT failure From 09:47 Hrs",
             "provider": "Provider A",
             "site": "Solar Plant",
             "parent_site": "Z-17",
@@ -1015,11 +1705,12 @@ class SolarDashboardPipelineIntegrationTests(SimpleTestCase):
             {"energy_type": "solar"},
         )
         request.user = SimpleNamespace(username="test_user")
+        request.session = {"selected_energy_type": "wind"}
         response = object()
         prediction_result = {
             "predictions": [{
                 "asset": "Z-17_INV-01",
-                "provider": "Provider A",
+                "provider": "provider",
                 "rds_code": "MSA11",
                 "probability": 0.6,
                 "date": "2024-05-06",
@@ -1047,7 +1738,7 @@ class SolarDashboardPipelineIntegrationTests(SimpleTestCase):
             return_value=None,
         ), patch(
             "customer_dashboard.views.cache.set",
-        ), patch(
+        ) as cache_set, patch(
             "customer_dashboard.views.PrescriptiveWorkOrder.objects.update_or_create",
         ) as work_order_upsert, patch(
             "customer_dashboard.views.analyze_predictive_failures",
@@ -1059,11 +1750,23 @@ class SolarDashboardPipelineIntegrationTests(SimpleTestCase):
             result = _breakdown_analysis(
                 request,
                 default_btype="prescriptive",
+                energy_type_override="solar",
             )
 
         self.assertIs(result, response)
+        self.assertEqual(render.call_args.args[1], "solar_prescriptive_analysis.html")
+        self.assertEqual(request.session["selected_energy_type"], "solar")
         analyzed_events = analyze.call_args.args[0]
         self.assertEqual(len(analyzed_events), 1)
+        provider_scope = next(
+            scope_filter
+            for scope_filter in render.call_args.args[2]["scope_filters"]
+            if scope_filter["name"] == "provider"
+        )
+        self.assertEqual(
+            [option["value"] for option in provider_scope["options"]],
+            ["provider"],
+        )
         self.assertEqual(
             analyzed_events.iloc[0]["event_category"],
             "FORCED_MAJOR",
@@ -1082,6 +1785,32 @@ class SolarDashboardPipelineIntegrationTests(SimpleTestCase):
             render.call_args.args[2]["work_orders"][0]["recommendation"],
             prediction_result["predictions"][0]["recommendation"],
         )
+        self.assertEqual(
+            cache_set.call_args.args[1]["solar_summary"]["kpis"]["episodes"],
+            1,
+        )
+        visualizations = render.call_args.args[2]["solar_visualizations"]
+        self.assertEqual(
+            set(visualizations),
+            {"breakdown", "recurrence", "predictive", "prescriptive"},
+        )
+        self.assertEqual(
+            visualizations["breakdown"]["component_pareto"][0]["asset"],
+            "Z-17_INV-01",
+        )
+        self.assertEqual(
+            visualizations["prescriptive"]["action_queue"][0]["rds_code"],
+            "MSA11",
+        )
+        self.assertEqual(
+            visualizations["recurrence"]["daylight_trip_histogram"]["counts"][7],
+            1,
+        )
+        recurrence_row = visualizations["recurrence"]["recurrence_table"][0]
+        self.assertEqual(recurrence_row["failures_last_30d"], 1)
+        self.assertEqual(recurrence_row["failures_last_90d"], 1)
+        self.assertEqual(recurrence_row["failures_last_365d"], 1)
+        json.dumps(visualizations)
 
 class PredictiveAnalysisCacheKeyTests(SimpleTestCase):
     @patch("customer_dashboard.views.UploadMetadata.objects.filter")
@@ -1155,6 +1884,46 @@ class PredictiveAnalysisCacheKeyTests(SimpleTestCase):
                 energy_type="solar",
             ),
         )
+        self.assertNotEqual(
+            key,
+            _predictive_analysis_cache_key(
+                "user",
+                ["user_breakdowndata"],
+                "next_tbf_days",
+                selected_filters={"provider": "Acme"},
+            ),
+        )
+
+
+class AnalysisScopeFilterTests(SimpleTestCase):
+    def test_scope_options_and_missing_value_filters(self):
+        events = pd.DataFrame({
+            "provider": ["Zen", None, "", "Acme"],
+            "site": ["North", "North", "South", "North"],
+            "state": ["CA", "CA", "CA", None],
+        })
+
+        filters = _build_analysis_scope_filters(
+            events,
+            {"provider": "__missing__", "site": "North", "state": ""},
+            provider_options=["OEM B"],
+        )
+        provider_filter = next(
+            scope_filter
+            for scope_filter in filters
+            if scope_filter["name"] == "provider"
+        )
+        self.assertEqual(provider_filter["selected"], "__missing__")
+        self.assertEqual(
+            [option["value"] for option in provider_filter["options"]],
+            ["__missing__", "Acme", "OEM B", "Zen"],
+        )
+
+        filtered = _apply_analysis_scope_filters(events, {
+            "provider": "__missing__",
+            "site": "North",
+        })
+        self.assertEqual(filtered.index.tolist(), [1])
 
     @patch("customer_dashboard.views.UploadMetadata.objects.filter")
     @patch("accounts.models.BreakdownClassificationJob.objects.filter")
@@ -1237,6 +2006,59 @@ class PredictiveAnalysisCacheKeyTests(SimpleTestCase):
             render.call_args.args[2]["predictions"],
             cached_analysis["predictions"],
         )
+        self.assertNotIn(
+            "solar_visualizations",
+            render.call_args.args[2],
+        )
+
+    def test_prescriptive_csv_download_uses_cached_predictions(self):
+        table_name = "test_user_provider_wind_breakdowndata"
+        cursor_context = MagicMock()
+        cursor_context.__enter__.return_value.fetchall.return_value = [
+            (table_name,),
+        ]
+        csv_response = object()
+        request = RequestFactory().get(
+            "/prescriptive-analysis/",
+            {"target": "next_tbf_days", "download": "csv"},
+        )
+        request.user = SimpleNamespace(username="test_user")
+        request.session = {}
+
+        with patch(
+            "customer_dashboard.views.connection",
+            SimpleNamespace(
+                cursor=MagicMock(return_value=cursor_context)
+            ),
+        ), patch(
+            "customer_dashboard.views._latest_breakdown_table",
+            return_value=table_name,
+        ), patch(
+            "customer_dashboard.views._predictive_analysis_cache_key",
+            return_value="cached-analysis-key",
+        ), patch(
+            "customer_dashboard.views.cache.get",
+            return_value={"predictions": [{"component": "Gearbox"}]},
+        ), patch(
+            "customer_dashboard.views._prescriptive_analysis_csv_response",
+            return_value=csv_response,
+        ) as csv_response_builder, patch(
+            "customer_dashboard.views._load_breakdown_analysis_table",
+        ) as load_table, patch(
+            "customer_dashboard.views.render",
+        ) as render:
+            response = _breakdown_analysis(
+                request,
+                default_btype="prescriptive",
+            )
+
+        self.assertIs(response, csv_response)
+        csv_response_builder.assert_called_once_with(
+            {"predictions": [{"component": "Gearbox"}]},
+            "wind",
+        )
+        load_table.assert_not_called()
+        render.assert_not_called()
 
     @patch("customer_dashboard.views._load_breakdown_analysis_table")
     @patch("customer_dashboard.views._recurrence_analysis_cache_key")
@@ -1286,6 +2108,38 @@ class PredictiveAnalysisCacheKeyTests(SimpleTestCase):
 
 
 class BreakdownDashboardSchemaTests(SimpleTestCase):
+    def test_infers_provider_only_from_matching_user_and_energy_table_name(self):
+        self.assertEqual(
+            _breakdown_provider_from_table(
+                "test_user_provider_a_wind_breakdowndata",
+                "TEST_USER",
+                "wind",
+            ),
+            "provider_a",
+        )
+        self.assertEqual(
+            _breakdown_provider_from_table(
+                "test_user_provider_a_wind",
+                "test_user",
+                "wind",
+            ),
+            "provider_a",
+        )
+        self.assertIsNone(
+            _breakdown_provider_from_table(
+                "other_user_provider_a_wind_breakdowndata",
+                "test_user",
+                "wind",
+            )
+        )
+        self.assertIsNone(
+            _breakdown_provider_from_table(
+                "test_user_provider_a_solar_breakdowndata",
+                "test_user",
+                "wind",
+            )
+        )
+
     def test_selects_canonical_and_legacy_user_tables(self):
         tables = [
             "test_user_provider_wind_breakdowndata",
@@ -1392,21 +2246,50 @@ class BreakdownHoursDashboardDataTests(SimpleTestCase):
         self.assertEqual(
             json.loads(context["all_wtgs_json"]),
             [
-                {"wtg": "WTG-1", "hours": 10},
-                {"wtg": "WTG-2", "hours": 1.25},
+                {
+                    "wtg": "WTG-1",
+                    "hours": 10,
+                    "incidents": 2,
+                    "avg_incident_dur": 5,
+                },
+                {
+                    "wtg": "WTG-2",
+                    "hours": 1.25,
+                    "incidents": 1,
+                    "avg_incident_dur": 1.25,
+                },
             ],
         )
         self.assertEqual(context["kpi_total_hrs"], 11.25)
         self.assertEqual(context["kpi_worst_wtg"], "WTG-1")
         self.assertEqual(context["kpi_total_incidents"], 3)
         self.assertEqual(context["kpi_total_wtgs"], 2)
+        self.assertEqual(context["kpi_repeat_assets"], 1)
+        self.assertEqual(context["kpi_repeat_asset_share"], 50)
         self.assertEqual(context["kpi_top_cause"], "Gearbox")
         self.assertEqual(context["kpi_top_cause_hrs"], 8)
         self.assertEqual(context["kpi_avg_trip_dur"], 3.75)
         self.assertEqual(context["table_data"][0]["oem"], "OEM A")
         self.assertEqual(context["table_data"][0]["avg_incident_dur"], 5)
         self.assertEqual(
+            [
+                (row["wtg"], row["priority_rank"], row["decision_signal"])
+                for row in context["priority_table_data"]
+            ],
+            [
+                ("WTG-1", 1, "Recurring + prolonged"),
+                ("WTG-2", 2, "Within fleet average"),
+            ],
+        )
+        self.assertEqual(
             json.loads(context["top_causes_json"]),
+            [
+                {"cause": "Gearbox", "hours": 8},
+                {"cause": "Generator", "hours": 3},
+            ],
+        )
+        self.assertEqual(
+            json.loads(context["all_causes_json"]),
             [
                 {"cause": "Gearbox", "hours": 8},
                 {"cause": "Generator", "hours": 3},
@@ -1417,6 +2300,14 @@ class BreakdownHoursDashboardDataTests(SimpleTestCase):
         self.assertEqual(len(monthly_categories), 12)
         self.assertEqual(monthly_categories[-1], "Mar 2025")
         self.assertEqual(monthly_values[-3:], [4, 0, 7])
+        self.assertEqual(
+            json.loads(context["monthly_trend_json"]),
+            [
+                {"month": "2025-01", "hours": 4},
+                {"month": "2025-02", "hours": 0},
+                {"month": "2025-03", "hours": 7},
+            ],
+        )
 
     def test_empty_data_produces_safe_zero_kpis_and_empty_chart_datasets(self):
         context = _build_breakdown_hours_dashboard_data({}, {}, {}, {}, {})
@@ -1424,9 +2315,14 @@ class BreakdownHoursDashboardDataTests(SimpleTestCase):
         self.assertEqual(context["kpi_total_hrs"], 0)
         self.assertEqual(context["kpi_worst_wtg"], "N/A")
         self.assertEqual(context["kpi_avg_hrs"], 0)
+        self.assertEqual(context["kpi_repeat_assets"], 0)
+        self.assertEqual(context["kpi_repeat_asset_share"], 0)
+        self.assertEqual(context["priority_table_data"], [])
         self.assertEqual(json.loads(context["all_wtgs_json"]), [])
         self.assertEqual(json.loads(context["monthly_cats_json"]), [])
+        self.assertEqual(json.loads(context["monthly_trend_json"]), [])
         self.assertEqual(json.loads(context["top_causes_json"]), [])
+        self.assertEqual(json.loads(context["all_causes_json"]), [])
 
     def test_canonical_overall_breakdown_populates_template_datasets(self):
         class Cursor:
@@ -1451,9 +2347,15 @@ class BreakdownHoursDashboardDataTests(SimpleTestCase):
                         ("provider",),
                         ("system_name",),
                         ("standard_component",),
+                        ("event_category",),
+                        ("event_category_source",),
+                        ("breakdown_remarks",),
+                        ("rds_code",),
                     ]
                 if query.startswith("SELECT `loc_no`, SUM("):
                     return [("WTG-1", 6, 2, "OEM A")]
+                if query.startswith("SELECT `event_category`,"):
+                    return [("FORCED_MAJOR", None, "Gearbox failure", "MDK20", 6)]
                 if query.startswith("SELECT DATE_FORMAT"):
                     return [("2025-03", 6)]
                 if query.startswith("SELECT COALESCE"):
@@ -1482,5 +2384,58 @@ class BreakdownHoursDashboardDataTests(SimpleTestCase):
         self.assertEqual(context["selected_providers"], ["OEM A"])
         self.assertEqual(context["selected_wtgs"], ["WTG-1"])
         self.assertEqual(json.loads(context["all_wtgs_json"]), [
-            {"wtg": "WTG-1", "hours": 6},
+            {
+                "wtg": "WTG-1",
+                "hours": 6,
+                "incidents": 2,
+                "avg_incident_dur": 3,
+            },
         ])
+        self.assertEqual(context["kpi_repeat_assets"], 1)
+        self.assertEqual(context["kpi_repeat_asset_share"], 100)
+        self.assertEqual(context["category_cards"][0]["code"], "FM")
+        self.assertEqual(context["category_cards"][0]["count"], 1)
+        self.assertEqual(context["category_cards"][0]["hours"], 6)
+
+    def test_canonical_filter_infers_provider_for_tables_without_provider_column(self):
+        class Cursor:
+            query = ""
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+            def execute(self, query, params=None):
+                self.query = query
+
+            def fetchall(self):
+                query = self.query.lstrip()
+                if query.startswith("SHOW COLUMNS"):
+                    return [("loc_no",), ("gen_date",), ("duration_hrs",)]
+                if query.startswith("SELECT `loc_no`, SUM("):
+                    return [("WTG-1", 6, 2, None)]
+                if query.startswith("SELECT DATE_FORMAT"):
+                    return [("2025-03", 6)]
+                if "SELECT DISTINCT `loc_no`" in query:
+                    return [("WTG-1",)]
+                return []
+
+        request = RequestFactory().get(
+            "/customer/dashboard_breakdown",
+            {"energy_type": "wind", "provider": "provider_a"},
+        )
+        request.user = SimpleNamespace(username="test_user")
+        with patch(
+            "customer_dashboard.views.connection",
+            SimpleNamespace(cursor=Cursor),
+        ):
+            context = _canonical_overall_breakdown_context(
+                request,
+                ["test_user_provider_a_wind_breakdowndata"],
+            )
+
+        self.assertEqual(context["providers"], ["provider_a"])
+        self.assertEqual(context["selected_providers"], ["provider_a"])
+        self.assertEqual(context["kpi_total_hrs"], 6)

@@ -1,7 +1,9 @@
-from bisect import bisect_left
-from datetime import time
+import calendar
 import math
 import re
+from bisect import bisect_left
+from collections import defaultdict
+from datetime import date, time
 
 import pandas as pd
 
@@ -10,6 +12,7 @@ CLASSIFIER_MINIMUM_SAMPLES = 10
 REGRESSOR_MINIMUM_SAMPLES = 5
 FORECAST_HORIZON_DAYS = 30
 HIGH_RISK_THRESHOLD = 0.7
+MEDIUM_RISK_THRESHOLD = 0.4
 
 REGRESSION_TARGETS = {
     "next_tbf_days": {
@@ -27,6 +30,22 @@ def _text_identifier(value):
     if value is None or pd.isna(value):
         return ""
     return str(value).strip()
+
+
+def _component_display_name(*values):
+    unavailable_names = {
+        "uncategorized",
+        "uncategorised",
+        "unknown",
+        "unmapped",
+        "unmapped remark",
+        "unclassified",
+    }
+    for value in values:
+        name = _text_identifier(value)
+        if name and name.casefold() not in unavailable_names:
+            return name
+    return "Unclassified component"
 
 
 def _event_datetime(value, fallback_date=None):
@@ -113,14 +132,15 @@ def build_predictive_training_data(events):
 
     grouped_events = {}
     valid_events = []
-    observation_dates = []
-    for position, (_, row) in enumerate(data.iterrows()):
+    observation_dates_by_provider = {}
+    for position, row in enumerate(data.to_dict("records")):
+        provider = _text_identifier(row.get("provider")) or "Unknown"
         event_date = _event_datetime(row.get("gen_date"))
         start = _event_datetime(row.get("start_time"), event_date)
         if start is None:
             start = event_date
         if start is not None:
-            observation_dates.append(start)
+            observation_dates_by_provider.setdefault(provider, []).append(start)
 
         asset = _text_identifier(row.get("loc_no"))
         rds_code = _text_identifier(row.get("rds_code"))
@@ -141,15 +161,30 @@ def build_predictive_training_data(events):
 
         event = {
             "asset": asset,
-            "provider": _text_identifier(row.get("provider")) or "Unknown",
+            "provider": provider,
+            "site": (
+                _text_identifier(row.get("site"))
+                or _text_identifier(row.get("parent_site"))
+                or None
+            ),
             "rds_code": rds_code,
+            "component": _component_display_name(
+                row.get("standard_component"),
+                row.get("subsystem_name"),
+                row.get("system_name"),
+            ),
+            "subsystem": _component_display_name(
+                row.get("subsystem_name"),
+                row.get("system_name"),
+                row.get("standard_component"),
+            ),
             "start": start,
             "end": end,
             "duration_hours": duration,
             "position": position,
         }
         valid_events.append(event)
-        grouped_events.setdefault((asset, rds_code), []).append(event)
+        grouped_events.setdefault((provider, asset, rds_code), []).append(event)
 
     if not valid_events:
         return {
@@ -158,14 +193,17 @@ def build_predictive_training_data(events):
             "current_states": [],
         }
 
-    observation_date = max(observation_dates or [
-        event["start"] for event in valid_events
-    ])
     classifier_rows = []
     regression_rows = []
     current_states = []
-    for (asset, rds_code), group in grouped_events.items():
+    for (provider, asset, rds_code), group in grouped_events.items():
         group.sort(key=lambda event: (event["start"], event["position"]))
+        observation_date = max(
+            observation_dates_by_provider.get(
+                provider,
+                [event["start"] for event in group],
+            )
+        )
         ordered_starts = [event["start"] for event in group]
         for offset, event in enumerate(group):
             features = _event_features(event, group, offset, ordered_starts)
@@ -194,8 +232,11 @@ def build_predictive_training_data(events):
                 current_states.append({
                     **features,
                     "asset": asset,
-                    "provider": event["provider"],
+                    "provider": provider,
+                    "site": event["site"],
                     "rds_code": rds_code,
+                    "component": event["component"],
+                    "subsystem": event["subsystem"],
                     "date": event["start"].strftime("%Y-%m-%d"),
                 })
 
@@ -259,6 +300,10 @@ def _management_kpis(predictions, regression_label, regression_unit):
         if scored_regression_values
         else "Not available"
     )
+    recurrent_component_count = sum(
+        (prediction.get("failures_last_90d") or 0) >= 3
+        for prediction in predictions
+    )
     return [
         {
             "label": "High-risk components",
@@ -267,7 +312,7 @@ def _management_kpis(predictions, regression_label, regression_unit):
                 for probability in scored_probabilities
             ) if scored_probabilities else "Not available",
             "unit": "components",
-            "caption": f"P30D at or above {HIGH_RISK_THRESHOLD:.0%}",
+            "caption": "Prioritize for inspection",
             "border_style": "danger",
             "value_style": "danger",
         },
@@ -288,18 +333,260 @@ def _management_kpis(predictions, regression_label, regression_unit):
             "value_style": "primary",
         },
         {
-            "label": "Risk-score coverage",
-            "value": (
-                f"{len(scored_probabilities)} / {len(predictions)}"
-                if predictions
-                else "0 / 0"
-            ),
-            "unit": "",
-            "caption": "Current component states scored / eligible",
-            "border_style": "success",
-            "value_style": "success",
+            "label": "3+ failures in 90 days",
+            "value": recurrent_component_count,
+            "unit": "components",
+            "caption": "Recent repeat-failure pattern",
+            "border_style": "danger",
+            "value_style": "danger",
         },
     ]
+
+
+def build_prescriptive_visualizations(predictions):
+    """Prepare risk, provider workload, downtime exposure, and action aggregates."""
+    tiers = (
+        ("High", HIGH_RISK_THRESHOLD, "#dc3545"),
+        ("Medium", MEDIUM_RISK_THRESHOLD, "#f0ad00"),
+        ("Low", 0.0, "#198754"),
+        ("Unscored", None, "#6c757d"),
+    )
+    action_colors = {
+        "Immediate inspection": "#dc3545",
+        "Preventive inspection": "#f0ad00",
+        "Routine monitoring": "#198754",
+        "Manual review": "#6c757d",
+    }
+    providers = defaultdict(lambda: {label: 0 for label, _, _ in tiers})
+    action_counts = defaultdict(int)
+    downtime_exposure = defaultdict(float)
+    urgency_points = []
+
+    def finite_number(value):
+        if value is None:
+            return None
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return None
+        return number if math.isfinite(number) else None
+
+    for prediction in predictions:
+        probability = finite_number(prediction.get("probability"))
+        provider = prediction.get("provider") or "Unknown"
+        if probability is None:
+            tier = "Unscored"
+            action = "Manual review"
+        elif probability >= HIGH_RISK_THRESHOLD:
+            tier = "High"
+            action = "Immediate inspection"
+        elif probability >= MEDIUM_RISK_THRESHOLD:
+            tier = "Medium"
+            action = "Preventive inspection"
+        else:
+            tier = "Low"
+            action = "Routine monitoring"
+
+        providers[provider][tier] += 1
+        action_counts[action] += 1
+
+        days_until_failure = finite_number(
+            prediction.get("predicted_days_until_failure")
+        )
+        downtime_hours = finite_number(prediction.get("predicted_mttr_hrs"))
+        if days_until_failure is not None and downtime_hours is not None:
+            urgency_points.append({
+                "x": round(days_until_failure, 2),
+                "y": round(downtime_hours, 2),
+                "asset": prediction.get("asset") or "Unknown",
+                "component": (
+                    prediction.get("component")
+                    or prediction.get("rds_code")
+                    or "Unknown"
+                ),
+                "provider": provider,
+                "probability": probability,
+                "tier": tier,
+            })
+
+        if probability is not None and downtime_hours is not None:
+            downtime_exposure[provider] += probability * downtime_hours
+
+    provider_labels = sorted(providers, key=str.casefold)
+    return {
+        "urgency_matrix": {
+            "points": urgency_points,
+        },
+        "provider_workload": {
+            "labels": provider_labels,
+            "datasets": [
+                {
+                    "label": label,
+                    "color": color,
+                    "data": [providers[provider][label] for provider in provider_labels],
+                }
+                for label, _, color in tiers
+            ],
+        },
+        "downtime_exposure": {
+            "labels": sorted(downtime_exposure, key=str.casefold),
+            "values": [
+                round(downtime_exposure[provider], 2)
+                for provider in sorted(downtime_exposure, key=str.casefold)
+            ],
+            "effort_data_available": False,
+        },
+        "action_breakdown": [
+            {
+                "label": label,
+                "count": count,
+                "color": action_colors[label],
+            }
+            for label, count in sorted(action_counts.items())
+        ],
+    }
+
+
+def build_predictive_visualizations(predictions, today=None):
+    """Aggregate component scores for fleet, subsystem, site, and downtime views."""
+    scored = [
+        prediction for prediction in predictions
+        if prediction.get("probability") is not None
+    ]
+    tiers = (
+        ("High", HIGH_RISK_THRESHOLD, 1.0, "#dc3545"),
+        ("Medium", MEDIUM_RISK_THRESHOLD, HIGH_RISK_THRESHOLD, "#f0ad00"),
+        ("Low", 0.0, MEDIUM_RISK_THRESHOLD, "#198754"),
+    )
+    risk_distribution = []
+    for label, lower_bound, upper_bound, color in tiers:
+        count = sum(
+            lower_bound <= prediction["probability"] < upper_bound
+            or (upper_bound == 1.0 and prediction["probability"] == 1.0)
+            for prediction in scored
+        )
+        risk_distribution.append({
+            "label": label,
+            "count": count,
+            "color": color,
+        })
+
+    subsystem_totals = defaultdict(float)
+    subsystem_labels = {}
+    site_counts = defaultdict(lambda: {label: 0 for label, *_ in tiers})
+    site_labels = {}
+    for prediction in scored:
+        probability = prediction["probability"]
+        subsystem_label = (
+            prediction.get("subsystem")
+            or "Unclassified subsystem"
+        )
+        subsystem_key = subsystem_label.casefold()
+        subsystem_labels.setdefault(subsystem_key, subsystem_label)
+        subsystem_totals[subsystem_key] += probability
+        site = prediction.get("site")
+        if not site or site.casefold() == "unknown":
+            continue
+        site_key = site.casefold()
+        site_labels.setdefault(site_key, site)
+        if probability >= HIGH_RISK_THRESHOLD:
+            tier = "High"
+        elif probability >= MEDIUM_RISK_THRESHOLD:
+            tier = "Medium"
+        else:
+            tier = "Low"
+        site_counts[site_key][tier] += 1
+
+    subsystem_ranking = [
+        {
+            "label": subsystem_labels[key],
+            "expected_failures": round(expected_failures, 2),
+        }
+        for key, expected_failures in sorted(
+            subsystem_totals.items(),
+            key=lambda item: (-item[1], subsystem_labels[item[0]].casefold()),
+        )[:10]
+    ]
+
+    max_site_count = max(
+        (max(counts.values()) for counts in site_counts.values()),
+        default=0,
+    )
+
+    def heatmap_color(color, count):
+        if not count or not max_site_count:
+            return "#f8fafc"
+        mix = 0.18 + 0.62 * count / max_site_count
+        channels = tuple(
+            int(int(color[index:index + 2], 16) * mix + 255 * (1 - mix))
+            for index in (1, 3, 5)
+        )
+        return "#{:02x}{:02x}{:02x}".format(*channels)
+
+    site_heatmap = []
+    for site_key, counts in sorted(
+        site_counts.items(),
+        key=lambda item: (
+            -item[1]["High"],
+            -(item[1]["High"] + item[1]["Medium"]),
+            site_labels[item[0]].casefold(),
+        ),
+    )[:20]:
+        site_heatmap.append({
+            "site": site_labels[site_key],
+            "tiers": [
+                {
+                    "label": label,
+                    "count": counts[label],
+                    "background": heatmap_color(color, counts[label]),
+                    "color": color,
+                }
+                for label, _, _, color in tiers
+            ],
+        })
+
+    if today is None:
+        today = date.today()
+    month_starts = []
+    for offset in range(3):
+        month_index = today.month - 1 + offset
+        year = today.year + month_index // 12
+        month = month_index % 12 + 1
+        month_starts.append(date(year, month, 1))
+    month_labels = [
+        calendar.month_name[month.month] + f" {month.year}"
+        for month in month_starts
+    ]
+    monthly_downtime = sum(
+        prediction["probability"] * prediction["predicted_mttr_hrs"]
+        for prediction in scored
+        if prediction.get("predicted_mttr_hrs") is not None
+    )
+    has_downtime_estimates = bool(scored) and any(
+        prediction.get("predicted_mttr_hrs") is not None
+        for prediction in scored
+    )
+
+    return {
+        "risk_distribution": risk_distribution,
+        "risk_scored_count": len(scored),
+        "subsystem_ranking": subsystem_ranking,
+        "site_heatmap": site_heatmap,
+        "downtime_timeline": {
+            "labels": month_labels,
+            "values": (
+                [round(monthly_downtime, 1)] * len(month_labels)
+                if has_downtime_estimates
+                else []
+            ),
+            "available": has_downtime_estimates,
+        },
+        "downtime_basis": (
+            "Run-rate scenario: repeats each 30-day risk and predicted repair "
+            "duration across the quarter. This is not a quarter-specific "
+            "generation-loss forecast."
+        ),
+    }
 
 
 def analyze_predictive_failures(events, regression_target="next_tbf_days"):
@@ -317,13 +604,18 @@ def analyze_predictive_failures(events, regression_target="next_tbf_days"):
         {
             "asset": state["asset"],
             "provider": state["provider"],
+            "site": state["site"],
             "rds_code": state["rds_code"],
+            "component": state["component"],
+            "subsystem": state["subsystem"],
             "date": state["date"],
             "failures_last_90d": state["failures_last_90d"],
             "tbf_days": state["tbf_days"],
             "probability": None,
             "probability_percent": None,
             "predicted_value": None,
+            "predicted_days_until_failure": None,
+            "predicted_mttr_hrs": None,
         }
         for state in current_states
     ]
@@ -351,6 +643,9 @@ def analyze_predictive_failures(events, regression_target="next_tbf_days"):
             predictions,
             result["regression_label"],
             result["regression_unit"],
+        )
+        result["predictive_visualizations"] = build_predictive_visualizations(
+            predictions
         )
         return result
 
@@ -431,7 +726,58 @@ def analyze_predictive_failures(events, regression_target="next_tbf_days"):
         predicted_values = model.predict(inference_features)
         for prediction, value in zip(predictions, predicted_values):
             prediction["predicted_value"] = round(max(0.0, float(value)), 2)
+            if regression_target == "next_tbf_days":
+                prediction["predicted_days_until_failure"] = prediction[
+                    "predicted_value"
+                ]
+            else:
+                prediction["predicted_mttr_hrs"] = prediction["predicted_value"]
         result["regression_status"] = "Trained"
+
+    alternate_target = (
+        "predicted_mttr_hrs"
+        if regression_target == "next_tbf_days"
+        else "next_tbf_days"
+    )
+    alternate_rows = [
+        row for row in regression_rows
+        if row.get(alternate_target) is not None
+        and math.isfinite(float(row[alternate_target]))
+        and float(row[alternate_target]) >= 0
+    ]
+    alternate_values = [
+        float(row[alternate_target]) for row in alternate_rows
+    ]
+    if (
+        len(alternate_rows) >= REGRESSOR_MINIMUM_SAMPLES
+        and len(set(alternate_values)) >= 2
+    ):
+        model = XGBRegressor(
+            n_estimators=100,
+            max_depth=3,
+            learning_rate=0.05,
+            subsample=0.9,
+            colsample_bytree=0.9,
+            objective="reg:squarederror",
+            random_state=42,
+            n_jobs=1,
+            verbosity=0,
+        )
+        training_features, inference_features = _encode_features(
+            alternate_rows, current_states
+        )
+        model.fit(training_features, alternate_values)
+        alternate_predictions = model.predict(inference_features)
+        prediction_field = (
+            "predicted_mttr_hrs"
+            if alternate_target == "predicted_mttr_hrs"
+            else "predicted_days_until_failure"
+        )
+        for prediction, value in zip(predictions, alternate_predictions):
+            prediction[prediction_field] = round(
+                max(0.0, float(value)),
+                2,
+            )
 
     predictions.sort(
         key=lambda prediction: (
@@ -445,5 +791,8 @@ def analyze_predictive_failures(events, regression_target="next_tbf_days"):
         predictions,
         result["regression_label"],
         result["regression_unit"],
+    )
+    result["predictive_visualizations"] = build_predictive_visualizations(
+        predictions
     )
     return result

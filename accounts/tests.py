@@ -17,6 +17,8 @@ from accounts.breakdown_mapping import (
     resolve_solar_breakdown_mappings,
 )
 from accounts.breakdown_event_category import (
+    classify_breakdown_display_category,
+    event_category_source_code,
     normalize_event_category,
     resolve_event_category,
 )
@@ -226,6 +228,23 @@ class BreakdownStructureMappingTests(SimpleTestCase):
             )
         )
 
+    def test_solar_upload_infers_unnamed_dgr_remark_column(self):
+        columns = ["date", "gf", "unnamed_19"]
+
+        mappings = resolve_solar_breakdown_mappings(columns, [])
+
+        self.assertTrue(has_required_breakdown_sources(columns, mappings))
+        self.assertEqual(
+            {mapping.source_header: mapping.canonical_header for mapping in mappings}[
+                "unnamed_19"
+            ],
+            "breakdown_remarks",
+        )
+        self.assertEqual(
+            _suggest_breakdown_mapping(columns, "solar")["unnamed_19"],
+            "breakdown_remarks",
+        )
+
     def test_solar_upload_matches_punctuated_category_headers(self):
         columns = ["dgr_date", "f_m", "g_f", "breakdown_remark"]
 
@@ -301,6 +320,29 @@ class BreakdownStructureMappingTests(SimpleTestCase):
         )
         self.assertEqual(rows["capacity_weighted_hrs"].tolist(), [1.5, 1.5])
         self.assertEqual(rows["actual_equipment_hrs"].tolist(), [1.5, 1.5])
+
+    def test_solar_compound_durations_preserve_partial_explicit_weights(self):
+        dataframe = pd.DataFrame([{
+            "date": "2024-05-06",
+            "remarks": (
+                "1) Inverter-01 IGBT failure from 09:00 to 10:00 "
+                "2) Inverter-02 IGBT failure from 09:00 to 12:00 "
+                "3) Inverter-03 IGBT failure"
+            ),
+            "u": 6,
+        }])
+        mappings = [
+            MappingRecord("date", "gen_date"),
+            MappingRecord("remarks", "breakdown_remarks"),
+            MappingRecord("u", "event_category_u"),
+        ]
+
+        rows, _ = canonicalize_breakdown_dataframe(dataframe, mappings)
+
+        self.assertEqual(
+            rows["capacity_weighted_hrs"].tolist(),
+            [1.0, 3.0, 2.0],
+        )
 
     def test_solar_unnamed_header_uses_label_from_previous_header_row(self):
         dataframe = pd.DataFrame(
@@ -569,6 +611,36 @@ class BreakdownStructureMappingTests(SimpleTestCase):
 
         self.assertEqual(_find_breakdown_source_indexes(sheets), [1])
 
+    def test_wind_breakdown_headers_are_detected_on_generically_named_sheet(self):
+        sheets = [
+            {
+                "name": "Generation",
+                "headers": ["Date", "WTG", "Daily Generation"],
+            },
+            {
+                "name": "Alarm Log",
+                "headers": ["Failure Date", "WTG No.", "Fault Description"],
+            },
+        ]
+
+        breakdown_indexes = _find_breakdown_source_indexes(sheets)
+
+        self.assertEqual(breakdown_indexes, [1])
+        normalized_headers = [
+            _clean_structure_header(header)
+            for header in sheets[1]["headers"]
+        ]
+        options = _build_breakdown_mapping_options(
+            normalized_headers,
+            pd.DataFrame(columns=normalized_headers),
+            include_cell_values=False,
+            energy_type_name="wind",
+        )
+        self.assertEqual(
+            [option["source_header"] for option in options],
+            ["failure_date", "wtg_no", "fault_description"],
+        )
+
     def test_related_content_in_next_15_rows_triggers_mapping_with_all_headers(self):
         dataframe = pd.DataFrame(
             [["normal data"]] * 14 + [["gearbox error reported"]]
@@ -658,7 +730,112 @@ class BreakdownStructureMappingTests(SimpleTestCase):
             sql for sql in create_statements if "_breakdowndata" not in sql
         )
         self.assertNotIn("`energy_type`", breakdown_create_sql)
+        self.assertNotIn("`weather`", breakdown_create_sql)
         self.assertIn("`energy_type`", generation_create_sql)
+
+    def test_solar_provider_structure_adds_weather_to_main_table(self):
+        pending = {
+            "provider_name": "solar_oem",
+            "selected_username": "test_user",
+            "user_id": 1,
+            "energy_type_name": "solar",
+            "sheets": [{
+                "name": "Generation",
+                "headers": ["date", "daily_generation"],
+            }],
+        }
+
+        database_connection = MagicMock()
+        with (
+            patch(
+                "accounts.views.Provider.objects.get_or_create",
+                return_value=(Provider(name="solar_oem"), True),
+            ),
+            patch(
+                "accounts.views.UserProvider.objects.get_or_create",
+                return_value=(MagicMock(), True),
+            ),
+            patch("accounts.views.connection", database_connection),
+        ):
+            tables = _create_provider_structure_tables(pending)
+
+        create_sql = next(
+            call.args[0]
+            for call in database_connection.cursor.return_value
+            .__enter__.return_value.execute.call_args_list
+            if call.args[0].lstrip().startswith("CREATE TABLE")
+        )
+        self.assertEqual(tables, ["test_user_solar_oem_solar"])
+        self.assertIn("`weather` TEXT NULL", create_sql)
+        self.assertIn("`date` DATE NULL", create_sql)
+        self.assertIn("`site` VARCHAR(255) NULL", create_sql)
+        self.assertIn("`location` VARCHAR(255) NULL", create_sql)
+        executed_sql = [
+            call.args[0]
+            for call in database_connection.cursor.return_value
+            .__enter__.return_value.execute.call_args_list
+        ]
+        self.assertIn(
+            "ALTER TABLE `test_user_solar_oem_solar` "
+            "ADD COLUMN `weather` TEXT NULL",
+            executed_sql,
+        )
+
+    def test_solar_weather_mapping_is_saved_and_added_to_breakdown_table(self):
+        pending = {
+            "provider_name": "solar_oem",
+            "selected_username": "test_user",
+            "user_id": 1,
+            "energy_type_name": "solar",
+            "mappings": {
+                "0": {
+                    "date": "gen_date",
+                    "remarks": "breakdown_remarks",
+                    "gf": "event_category_gf",
+                    "weather_condition": "weather",
+                },
+            },
+            "sheets": [{
+                "name": "Breakdown Data",
+                "headers": ["date", "remarks", "gf", "weather_condition"],
+            }],
+        }
+
+        database_connection = MagicMock()
+        with (
+            patch(
+                "accounts.views.Provider.objects.get_or_create",
+                return_value=(Provider(name="solar_oem"), True),
+            ),
+            patch(
+                "accounts.views.UserProvider.objects.get_or_create",
+                return_value=(MagicMock(), True),
+            ),
+            patch("accounts.views.ProviderColumnMapping.objects.filter"),
+            patch(
+                "accounts.views.ProviderColumnMapping.objects.bulk_create",
+            ) as bulk_create,
+            patch("accounts.views.connection", database_connection),
+        ):
+            tables = _create_provider_structure_tables(pending)
+
+        create_sql = next(
+            call.args[0]
+            for call in database_connection.cursor.return_value
+            .__enter__.return_value.execute.call_args_list
+            if call.args[0].lstrip().startswith("CREATE TABLE")
+        )
+        self.assertEqual(
+            tables,
+            ["test_user_solar_oem_solar_breakdowndata"],
+        )
+        self.assertIn("`weather` VARCHAR(100) NULL", create_sql)
+        saved_mappings = bulk_create.call_args.args[0]
+        self.assertTrue(any(
+            mapping.source_header == "weather_condition"
+            and mapping.canonical_header == "weather"
+            for mapping in saved_mappings
+        ))
 
     def test_provider_structure_returns_each_created_table_once(self):
         pending = {
@@ -727,12 +904,51 @@ class BreakdownStructureMappingTests(SimpleTestCase):
             "SCHEDULED",
         )
 
+    def test_dashboard_categories_preserve_codes_and_classify_remarks(self):
+        self.assertEqual(
+            classify_breakdown_display_category(
+                category="EXTERNAL_FORCE_MAJEURE",
+                category_source="GF",
+                raw_remark="Inverter trip",
+            ),
+            "GF",
+        )
+        self.assertEqual(
+            classify_breakdown_display_category(
+                category="FORCED_MAJOR",
+                raw_remark="Gearbox failure",
+            ),
+            "FM",
+        )
+        self.assertEqual(
+            classify_breakdown_display_category(
+                category="FORCED_MAJOR",
+                category_source="U",
+                raw_remark="Long equipment outage",
+            ),
+            "FM",
+        )
+        self.assertEqual(
+            classify_breakdown_display_category(raw_remark="Grid feeder outage"),
+            "GF",
+        )
+        self.assertEqual(
+            classify_breakdown_display_category(raw_remark="Planned annual service"),
+            "S",
+        )
+        self.assertEqual(
+            classify_breakdown_display_category(raw_remark="Unplanned inverter trip"),
+            "U",
+        )
+        self.assertEqual(event_category_source_code("FM"), "FM")
+        self.assertIsNone(event_category_source_code("FORCED_MAJOR"))
+
     def test_provider_category_is_normalized_during_mapping(self):
         dataframe = pd.DataFrame({
-            "event_date": ["2026-01-01", "2026-01-02"],
-            "wtg": ["WTG-1", "WTG-2"],
-            "remarks": ["scheduled maintenance", "grid fault"],
-            "category_code": ["PM", "GF"],
+            "event_date": ["2026-01-01", "2026-01-02", "2026-01-03"],
+            "wtg": ["WTG-1", "WTG-2", "WTG-3"],
+            "remarks": ["scheduled maintenance", "grid fault", "major outage"],
+            "category_code": ["PM", "GF", "FM"],
         })
         mappings = [
             MappingRecord("event_date", "gen_date"),
@@ -745,7 +961,11 @@ class BreakdownStructureMappingTests(SimpleTestCase):
 
         self.assertEqual(
             result["event_category"].tolist(),
-            ["SCHEDULED", "EXTERNAL_FORCE_MAJEURE"],
+            ["SCHEDULED", "EXTERNAL_FORCE_MAJEURE", "EXTERNAL_FORCE_MAJEURE"],
+        )
+        self.assertEqual(
+            result["event_category_source"].tolist(),
+            [None, "GF", "FM"],
         )
 
     def test_solar_category_duration_columns_expand_to_breakdown_rows(self):
@@ -974,11 +1194,12 @@ class BreakdownStructureMappingTests(SimpleTestCase):
             },
         )
 
-    def test_solar_mapping_targets_are_limited_to_the_six_source_fields(self):
+    def test_solar_mapping_targets_include_optional_weather_field(self):
         self.assertEqual(
             [field["name"] for field in SOLAR_BREAKDOWN_MAPPING_FIELDS],
             [
                 "gen_date",
+                "weather",
                 "event_category_gf",
                 "event_category_fm",
                 "event_category_u",
@@ -986,6 +1207,34 @@ class BreakdownStructureMappingTests(SimpleTestCase):
                 "breakdown_remarks",
             ],
         )
+
+    def test_solar_weather_header_is_suggested_and_canonicalized(self):
+        suggestions = _suggest_breakdown_mapping(
+            ["date", "remarks", "gf", "weather_condition"],
+            energy_type_name="solar",
+        )
+        self.assertEqual(suggestions["weather_condition"], "weather")
+        self.assertNotIn(
+            "weather_condition",
+            _suggest_breakdown_mapping(
+                ["date", "remarks", "weather_condition"],
+                energy_type_name="wind",
+            ),
+        )
+
+        dataframe = pd.DataFrame([{
+            "date": "2026-11-27",
+            "remarks": "Inverter fault",
+            "gf": 1,
+            "weather_condition": "Clear",
+        }])
+        mappings = [
+            MappingRecord(source, canonical)
+            for source, canonical in suggestions.items()
+        ]
+        rows, _ = canonicalize_breakdown_dataframe(dataframe, mappings)
+
+        self.assertEqual(rows["weather"].tolist(), ["Clear"])
 
     def test_state_value_is_canonicalized_for_recurrence_grouping(self):
         dataframe = pd.DataFrame({

@@ -312,7 +312,6 @@ from django.contrib.auth.models import User
 from accounts.models import Provider, EnergyType, UserProvider, ProviderColumnMapping
 from accounts.breakdown_mapping import (
     MULTI_SOURCE_BREAKDOWN_FIELDS,
-    SOLAR_BREAKDOWN_HEADER_ALIASES,
     SOLAR_EVENT_CATEGORY_FIELDS,
     is_summary_sheet,
     required_breakdown_fields,
@@ -347,30 +346,33 @@ BREAKDOWN_CANONICAL_FIELDS = [
     {"name": "state", "label": "State", "sql": "VARCHAR(100) NULL"},
     {"name": "gen_date", "label": "Event date", "sql": "DATE NULL"},
     {"name": "loc_no", "label": "Machine / asset ID", "sql": "VARCHAR(100) NULL"},
-    {"name": "parent_site", "label": "Parent site / location", "sql": "VARCHAR(100) NULL", "system": True},
-    {"name": "sub_asset_id", "label": "Sub-asset ID", "sql": "VARCHAR(150) NULL", "system": True},
     {"name": "breakdown_remarks", "label": "Breakdown remarks", "sql": "TEXT NULL"},
     {"name": "start_time", "label": "Start time", "sql": "DATETIME NULL"},
     {"name": "end_time", "label": "End time", "sql": "DATETIME NULL"},
     {"name": "duration_hrs", "label": "Duration (hours)", "sql": "FLOAT DEFAULT 0"},
-    {"name": "capacity_weighted_hrs", "label": "Capacity-weighted hours", "sql": "FLOAT NULL", "system": True},
-    {"name": "actual_equipment_hrs", "label": "Actual equipment hours", "sql": "FLOAT NULL", "system": True},
     {"name": "event_category", "label": "Event category", "sql": "VARCHAR(32) NULL"},
     {"name": "event_category_source", "label": "Event category source", "sql": "VARCHAR(8) NULL", "internal": True},
 ]
 
+SOLAR_WEATHER_FIELD = {
+    "name": "weather",
+    "label": "Weather",
+    "sql": "VARCHAR(100) NULL",
+}
 SOLAR_BREAKDOWN_CATEGORY_FIELDS = [
     {"name": canonical, "label": f"{category} duration (hours)"}
     for canonical, category in SOLAR_EVENT_CATEGORY_FIELDS.items()
 ]
 SOLAR_BREAKDOWN_MAPPING_FIELDS = [
     next(field for field in BREAKDOWN_CANONICAL_FIELDS if field["name"] == "gen_date"),
+    SOLAR_WEATHER_FIELD,
     next(field for field in SOLAR_BREAKDOWN_CATEGORY_FIELDS if field["name"] == "event_category_gf"),
     next(field for field in SOLAR_BREAKDOWN_CATEGORY_FIELDS if field["name"] == "event_category_fm"),
     next(field for field in SOLAR_BREAKDOWN_CATEGORY_FIELDS if field["name"] == "event_category_u"),
     next(field for field in SOLAR_BREAKDOWN_CATEGORY_FIELDS if field["name"] == "event_category_s"),
     next(field for field in BREAKDOWN_CANONICAL_FIELDS if field["name"] == "breakdown_remarks"),
 ]
+SOLAR_MAIN_STRUCTURE_COLUMNS = ("date", "site", "location", "weather")
 
 BREAKDOWN_HEADER_ALIASES = {
     "rds_code": {"rds_code", "rds_pp_code", "equipment_code"},
@@ -380,7 +382,15 @@ BREAKDOWN_HEADER_ALIASES = {
     "state": {"state", "state_name", "statename"},
     "gen_date": {"gen_date", "date", "breakdown_date", "event_date", "generation_date"},
     "loc_no": {"loc_no", "loc_no_", "location_no", "location_number", "wtg", "wtg_no", "wec", "machine_id", "asset_id"},
-    "breakdown_remarks": {"breakdown_remarks", "remarks", "remark", "breakdown_details", "description", "event_description"},
+    "breakdown_remarks": {
+        "breakdown_remarks",
+        "remarks",
+        "remark",
+        "breakdown_details",
+        "unnamed_19",
+        "description",
+        "event_description",
+    },
     "start_time": {"start_time", "breakdown_start", "start_datetime"},
     "end_time": {"end_time", "breakdown_end", "end_datetime"},
     "duration_hrs": {"duration_hrs", "duration_hours", "duration", "hours", "breakdown_hours"},
@@ -422,6 +432,52 @@ def _has_breakdown_related_headers(headers):
             re.findall(r"[a-z0-9]+", str(header).lower())
         )
         for header in headers
+    )
+
+
+def _breakdown_header_score(headers):
+    header_aliases = {
+        "date": {
+            "date",
+            "gen_date",
+            "generation_date",
+            "event_date",
+            "breakdown_date",
+            "failure_date",
+            "fault_date",
+        },
+        "asset": {
+            "loc_no",
+            "location_no",
+            "location_number",
+            "wtg",
+            "wtg_no",
+            "wec",
+            "machine",
+            "machine_id",
+            "asset_id",
+            "turbine",
+            "turbine_id",
+        },
+        "remarks": {
+            "breakdown_remarks",
+            "remarks",
+            "remark",
+            "breakdown_details",
+            "description",
+            "event_description",
+            "failure_description",
+            "fault_description",
+            "alarm_description",
+            "trip_reason",
+            "fault",
+            "failure",
+        },
+    }
+    normalized_headers = {_clean_structure_header(header) for header in headers}
+    return sum(
+        bool(normalized_headers & aliases)
+        for aliases in header_aliases.values()
     )
 
 
@@ -506,6 +562,29 @@ def _find_breakdown_source_indexes(sheets):
     if explicit_indexes:
         return explicit_indexes
 
+    header_candidates = [
+        (index, _breakdown_header_score(sheet["headers"]))
+        for index, sheet in enumerate(sheets)
+    ]
+    header_candidates = [
+        candidate for candidate in header_candidates if candidate[1] >= 2
+    ]
+    if header_candidates:
+        highest_score = max(score for _, score in header_candidates)
+        strongest_candidates = [
+            index
+            for index, score in header_candidates
+            if score == highest_score
+        ]
+        generation_candidates = [
+            index
+            for index in strongest_candidates
+            if _is_generation_structure_sheet(sheets[index]["name"])
+        ]
+        if generation_candidates:
+            return [generation_candidates[0]]
+        return strongest_candidates
+
     eligible_indexes = [
         index
         for index, sheet in enumerate(sheets)
@@ -584,11 +663,21 @@ def _read_provider_structure(file_path, file_ext):
 def _suggest_breakdown_mapping(headers, energy_type_name=""):
     suggestions = {}
     used_canonical = set()
+    solar_category_aliases = {
+        "fm": {"fm", "fm_hrs", "fm_hours", "force_majeure"},
+        "gf": {"gf", "gf_hrs", "gf_hours", "grid_failure"},
+        "u": {"u", "u_hrs", "u_hours", "unscheduled"},
+        "s": {"s", "s_hrs", "s_hours", "scheduled"},
+    }
     for header in headers:
         if "solar" in energy_type_name.lower():
+            if header in {"weather", "weather_condition", "weather_type", "condition"}:
+                suggestions[header] = "weather"
+                used_canonical.add("weather")
+                continue
             for canonical, category in SOLAR_EVENT_CATEGORY_FIELDS.items():
                 if (
-                    header in SOLAR_BREAKDOWN_HEADER_ALIASES[canonical]
+                    header in solar_category_aliases[category.lower()]
                     and canonical not in used_canonical
                 ):
                     suggestions[header] = canonical
@@ -605,6 +694,15 @@ def _suggest_breakdown_mapping(headers, energy_type_name=""):
                 used_canonical.add(canonical)
                 break
     return suggestions
+
+
+def _ensure_solar_weather_column(cursor, table_name):
+    cursor.execute(f"SHOW COLUMNS FROM `{table_name}`")
+    existing_columns = {row[0].lower() for row in cursor.fetchall()}
+    if "weather" not in existing_columns:
+        cursor.execute(
+            f"ALTER TABLE `{table_name}` ADD COLUMN `weather` TEXT NULL"
+        )
 
 
 def _create_provider_structure_tables(pending):
@@ -645,14 +743,17 @@ def _create_provider_structure_tables(pending):
                         "Map a source column to each required field before continuing: "
                         + ", ".join(sorted(missing))
                     )
+                breakdown_fields = list(BREAKDOWN_CANONICAL_FIELDS)
+                if "solar" in energy_type_name:
+                    breakdown_fields.append(SOLAR_WEATHER_FIELD)
                 column_defs = [
                     f"`{field['name']}` {field['sql']}"
-                    for field in BREAKDOWN_CANONICAL_FIELDS
+                    for field in breakdown_fields
                 ]
             else:
                 headers = list(dict.fromkeys(sheet["headers"]))
                 if "solar" in energy_type_name:
-                    for required_header in ("date", "site", "location"):
+                    for required_header in SOLAR_MAIN_STRUCTURE_COLUMNS:
                         if required_header not in headers:
                             headers.append(required_header)
                 column_defs = []
@@ -696,7 +797,7 @@ def _create_provider_structure_tables(pending):
                 if is_breakdown:
                     cursor.execute(f"SHOW COLUMNS FROM `{table_name}`")
                     existing_columns = {row[0].lower() for row in cursor.fetchall()}
-                    for field in BREAKDOWN_CANONICAL_FIELDS:
+                    for field in breakdown_fields:
                         if field["name"] not in existing_columns:
                             cursor.execute(
                                 f"ALTER TABLE `{table_name}` ADD COLUMN "
@@ -713,6 +814,8 @@ def _create_provider_structure_tables(pending):
                         )
                         for source, canonical in selected
                     ])
+                elif "solar" in energy_type_name:
+                    _ensure_solar_weather_column(cursor, table_name)
             created_tables.append(table_name)
     return list(dict.fromkeys(created_tables))
 
@@ -1083,7 +1186,7 @@ def add_provider_with_structure(request):
 
                 # Ensure required cols for solar
                 if is_solar:
-                    for rc in ["date", "site", "location"]:
+                    for rc in SOLAR_MAIN_STRUCTURE_COLUMNS:
                         if rc not in df.columns:
                             df[rc] = ""
 
@@ -1122,6 +1225,8 @@ def add_provider_with_structure(request):
 
                 with connection.cursor() as cursor:
                     cursor.execute(create_sql)
+                    if is_solar and sheet_type != "breakdown":
+                        _ensure_solar_weather_column(cursor, table_name)
                     if is_solar:
                         try:
                             cursor.execute(

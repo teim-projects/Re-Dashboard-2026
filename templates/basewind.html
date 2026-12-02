@@ -448,7 +448,7 @@ aria-expanded="{% if request.resolver_match.url_name == 'wind_breakdown_hours' o
 
    <span class="modern-menu-left">
       <i class="fa-solid fa-screwdriver-wrench"></i>
-      Breakdown
+      {% if energy_type == "solar" or request.GET.energy_type == "solar" %}Project Breakdown{% else %}Breakdown{% endif %}
    </span>
 
 <i class="fa-solid fa-angle-right modern-menu-arrow"></i> </a>
@@ -471,31 +471,31 @@ aria-expanded="{% if request.resolver_match.url_name == 'wind_breakdown_hours' o
    </a>
 
    <a class="{% if request.resolver_match.url_name == 'dashboard_breakdown' %}active{% endif %}"
-      href="{% url 'dashboard_breakdown' %}">
+      href="{% url 'dashboard_breakdown' %}{% if energy_type == 'solar' or request.GET.energy_type == 'solar' %}?energy_type=solar{% endif %}">
       <i class="fa-solid fa-chart-area"></i>
       Overall Breakdown
    </a>
 
    <a class="{% if request.resolver_match.url_name == 'breakdown_analysis' %}active{% endif %}"
-      href="{% url 'breakdown_analysis' %}">
+      href="{% url 'breakdown_analysis' %}{% if energy_type == 'solar' or request.GET.energy_type == 'solar' %}?energy_type=solar{% endif %}">
       <i class="fa-solid fa-chart-area"></i>
       Breakdown Analysis
    </a>
 
    <a class="{% if request.resolver_match.url_name == 'recurrence_risk' %}active{% endif %}"
-      href="{% url 'recurrence_risk' %}">
+      href="{% url 'recurrence_risk' %}{% if energy_type == 'solar' or request.GET.energy_type == 'solar' %}?energy_type=solar{% endif %}">
       <i class="fa-solid fa-triangle-exclamation"></i>
       Recurrence Risk
    </a>
 
    <a class="{% if request.resolver_match.url_name == 'predictive_analysis' %}active{% endif %}"
-      href="{% url 'predictive_analysis' %}">
+      href="{% url 'predictive_analysis' %}{% if energy_type == 'solar' or request.GET.energy_type == 'solar' %}?energy_type=solar{% endif %}">
       <i class="fa-solid fa-chart-line"></i>
       Predictive Analysis
    </a>
 
    <a class="{% if request.resolver_match.url_name == 'prescriptive_analysis' %}active{% endif %}"
-      href="{% url 'prescriptive_analysis' %}">
+      href="{% url 'prescriptive_analysis' %}{% if energy_type == 'solar' or request.GET.energy_type == 'solar' %}?energy_type=solar{% endif %}">
       <i class="fa-solid fa-wand-magic-sparkles"></i>
       Prescriptive Analysis
    </a>

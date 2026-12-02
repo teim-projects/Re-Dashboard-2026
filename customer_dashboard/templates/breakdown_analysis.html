@@ -8,6 +8,7 @@
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.2/css/all.min.css">
 <!-- Load Chart.js -->
 <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+{% include "analysis_filter_styles.html" %}
 
 <div class="container-fluid py-4" style="font-family: 'Inter', sans-serif; margin-top: 60px;" >
 
@@ -24,23 +25,15 @@
 <!-- ============================
      MODERN FILTER SECTION
 ============================= -->
-<div class="filter-wrapper mb-4">
+<div class="analysis-filter-shell mb-4">
+    <form method="GET" id="filtersForm" class="analysis-filter-toolbar{% if request.resolver_match.url_name == 'recurrence_risk' %} recurrence-risk-filter-toolbar{% endif %}">
+        <input type="hidden" name="energy_type" value="{{ energy_type }}">
 
-    <form method="GET" id="filtersForm" class="row gy-3 gx-4 align-items-end justify-content-between">
-
-        <div class="col-md-2">
-            <label class="filter-label" for="energyType">Energy type</label>
-            <select class="filter-field auto-submit" id="energyType" name="energy_type">
-                <option value="wind" {% if energy_type == "wind" %}selected{% endif %}>Wind</option>
-                <option value="solar" {% if energy_type == "solar" %}selected{% endif %}>Solar</option>
-            </select>
-        </div>
-
-        <!-- Breakdown Type -->
         {% if request.resolver_match.url_name != "recurrence_risk" %}
-        <div class="col-md-2">
-            <label class="filter-label">Type</label>
-            <select class="filter-field auto-submit" name="btype">
+        <div class="analysis-filter-pill">
+            <i class="fa-solid fa-chart-pie text-primary" aria-hidden="true"></i>
+            <label for="analysisType" class="visually-hidden">Breakdown type</label>
+            <select class="analysis-filter-control auto-submit" id="analysisType" name="btype">
                 <option value="repetitive" {% if btype == "repetitive" %}selected{% endif %}>Repetitive Breakdown</option>
                 <option value="extended" {% if btype == "extended" %}selected{% endif %}>Extended Breakdown</option>
             </select>
@@ -48,56 +41,41 @@
         {% endif %}
 
         {% if request.resolver_match.url_name == "recurrence_risk" %}
-        {% for field in recurrence_filter_fields %}
-        <div class="col-12 col-sm-6 col-xl-2">
-            <label class="filter-label" for="riskFilter{{ field }}">{{ recurrence_filter_labels|get_item:field }}</label>
-            <select class="filter-field auto-submit" id="riskFilter{{ field }}" name="{{ field }}">
-                <option value="">All {{ recurrence_filter_labels|get_item:field }}</option>
-                {% for value in recurrence_filter_options|get_item:field %}
-                    {% if value == "__missing__" %}
-                    <option value="__missing__" {% if selected_recurrence_filters|get_item:field == value %}selected{% endif %}>Unknown / Not provided</option>
-                    {% else %}
-                    <option value="{{ value }}" {% if selected_recurrence_filters|get_item:field == value %}selected{% endif %}>{{ value }}</option>
-                    {% endif %}
-                {% endfor %}
-            </select>
-        </div>
-        {% endfor %}
+        {% include "analysis_recurrence_filters.html" %}
         {% else %}
-        <!-- From Date -->
-        <div class="col-md-2">
-            <label class="filter-label">From</label>
-            <input type="date" class="filter-field" name="from" value="{{ date_from }}">
+        <div class="analysis-filter-pill">
+            <i class="fa-solid fa-calendar-alt text-primary" aria-hidden="true"></i>
+            <label for="analysisDateFrom">Date Range</label>
+            <div class="analysis-filter-date-values">
+                <input type="date" class="analysis-filter-control analysis-filter-date" id="analysisDateFrom" name="from" value="{{ date_from }}" aria-label="Start date">
+                <span class="analysis-filter-date-separator">to</span>
+                <input type="date" class="analysis-filter-control analysis-filter-date" name="to" value="{{ date_to }}" aria-label="End date">
+            </div>
         </div>
 
-        <!-- To Date -->
-        <div class="col-md-2">
-            <label class="filter-label">To</label>
-            <input type="date" class="filter-field" name="to" value="{{ date_to }}">
-        </div>
-
-        <!-- Asset -->
-        <div class="col-md-2">
-            <label class="filter-label">{% if energy_type == "solar" %}Asset{% else %}WTG{% endif %}</label>
-            <select class="filter-field" name="wtg">
-                <option value="">{% if energy_type == "solar" %}All assets{% else %}All WTGs{% endif %}</option>
+        <div class="analysis-filter-pill">
+            <i class="fa-solid fa-fan text-success" aria-hidden="true"></i>
+            <label for="analysisWtg">{% if energy_type == "solar" %}Asset{% else %}WTG{% endif %}</label>
+            <select class="analysis-filter-control" id="analysisWtg" name="wtg">
+                <option value="">All</option>
                 {% for m in wtg_options %}
                     <option value="{{ m }}" {% if wtg_filter == m %}selected{% endif %}>{{ m }}</option>
                 {% endfor %}
             </select>
         </div>
 
-        <div class="col-md-2">
+        <div class="analysis-filter-pill">
+            <i class="fa-solid fa-filter text-secondary" aria-hidden="true"></i>
             {% if btype == "extended" %}
-            <label class="filter-label">Threshold</label>
-            <select class="filter-field" name="threshold">
+            <label for="analysisThreshold">Threshold</label>
+            <select class="analysis-filter-control" id="analysisThreshold" name="threshold">
                 {% for option in threshold_options %}
                 <option value="{{ option.value }}" {% if threshold_filter == option.value %}selected{% endif %}>{{ option.label }}</option>
                 {% endfor %}
             </select>
             {% elif btype == "recurrence" %}
-            <label class="filter-label">Risk tier</label>
-            <select class="filter-field" name="severity">
+            <label for="analysisSeverity">Risk tier</label>
+            <select class="analysis-filter-control" id="analysisSeverity" name="severity">
                 <option value="">All tiers</option>
                 <option value="CRITICAL_RECURRENCE" {% if severity_filter == "CRITICAL_RECURRENCE" %}selected{% endif %}>Critical recurrence</option>
                 <option value="HIGH_RECURRENCE_RISK" {% if severity_filter == "HIGH_RECURRENCE_RISK" %}selected{% endif %}>High recurrence risk</option>
@@ -105,8 +83,8 @@
                 <option value="NORMAL" {% if severity_filter == "NORMAL" %}selected{% endif %}>Normal</option>
             </select>
             {% else %}
-            <label class="filter-label">Severity</label>
-            <select class="filter-field" name="severity">
+            <label for="analysisSeverity">Severity</label>
+            <select class="analysis-filter-control" id="analysisSeverity" name="severity">
                 <option value="">All</option>
                 <option value="Critical" {% if severity_filter == "Critical" %}selected{% endif %}>Critical</option>
                 <option value="High" {% if severity_filter == "High" %}selected{% endif %}>High</option>
@@ -115,102 +93,30 @@
             </select>
             {% endif %}
         </div>
+        {% include "analysis_scope_filters.html" %}
         {% endif %}
 
         {% if request.resolver_match.url_name != "recurrence_risk" %}
-        <div class="col-md-2 text-center">
-            <button class="btn btn-primary w-100 apply-btn">
-                <i class="fa-solid fa-filter"></i> Apply
+            <div class="analysis-filter-actions">
+            <button type="submit" class="analysis-filter-action analysis-filter-apply">
+                <i class="fa-solid fa-filter" aria-hidden="true"></i> Apply
             </button>
-            <a href="{% if request.resolver_match.url_name == 'recurrence_risk' %}{% url 'recurrence_risk' %}{% else %}{% url 'breakdown_analysis' %}{% endif %}" class="btn btn-light w-100 mt-2 reset-btn">
-                Reset
+            <a href="{% url 'breakdown_analysis' %}{% if energy_type == 'solar' %}?energy_type=solar{% endif %}" class="analysis-filter-action analysis-filter-reset">
+                <i class="fa-solid fa-rotate" aria-hidden="true"></i> Reset
             </a>
-        </div>
+            </div>
         {% else %}
-        <div class="col-12 col-sm-6 col-xl-2 ms-xl-auto text-end">
-            <a href="{% url 'recurrence_risk' %}" class="btn btn-light reset-btn">
-                Reset
+            <a href="{% url 'recurrence_risk' %}" class="analysis-filter-action analysis-filter-reset">
+                <i class="fa-solid fa-rotate" aria-hidden="true"></i> Reset
             </a>
-        </div>
-        <div class="col-12">
-            <small class="text-muted">Filters combine together; values missing from uploaded data can be selected as Unknown / Not provided.</small>
-        </div>
         {% endif %}
-
     </form>
+    {% if request.resolver_match.url_name == "recurrence_risk" %}
+    <small class="d-block text-muted mt-2">Filters combine together; values missing from uploaded data can be selected as Unknown / Not provided.</small>
+    {% endif %}
 </div>
 
-{% if energy_type == "solar" and solar_summary %}
-<section class="card shadow-sm mb-4">
-    <div class="card-header bg-white">
-        <h2 class="h5 mb-0">Solar Breakdown Overview</h2>
-    </div>
-    <div class="card-body">
-        <div class="row g-3 mb-4">
-            <div class="col-sm-6 col-xl-3">
-                <div class="border rounded p-3 h-100">
-                    <div class="small text-muted">Continuous breakdown episodes</div>
-                    <div class="fs-4 fw-bold">{{ solar_summary.kpis.episodes }}</div>
-                </div>
-            </div>
-            <div class="col-sm-6 col-xl-3">
-                <div class="border rounded p-3 h-100">
-                    <div class="small text-muted">Outage days</div>
-                    <div class="fs-4 fw-bold">{{ solar_summary.kpis.outage_days }}</div>
-                </div>
-            </div>
-            <div class="col-sm-6 col-xl-3">
-                <div class="border rounded p-3 h-100">
-                    <div class="small text-muted">Estimated generation loss</div>
-                    <div class="fs-4 fw-bold">{{ solar_summary.kpis.estimated_gen_loss_kwh|default_if_none:"Unavailable"|floatformat:1 }}{% if solar_summary.kpis.estimated_gen_loss_kwh != None %} kWh{% endif %}</div>
-                </div>
-            </div>
-            <div class="col-sm-6 col-xl-3">
-                <div class="border rounded p-3 h-100">
-                    <div class="small text-muted">Revenue exposure</div>
-                    <div class="fs-4 fw-bold">₹{{ solar_summary.kpis.revenue_loss_inr|default_if_none:"Unavailable"|floatformat:0 }}</div>
-                </div>
-            </div>
-        </div>
-        <div class="row g-3 mb-4">
-            <div class="col-md-4"><span class="text-muted">Capacity-weighted downtime:</span> {{ solar_summary.kpis.capacity_weighted_hrs|default_if_none:"Unavailable"|floatformat:2 }} h</div>
-            <div class="col-md-4"><span class="text-muted">Actual equipment downtime:</span> {{ solar_summary.kpis.actual_equipment_hrs|default_if_none:"Unavailable"|floatformat:2 }} h</div>
-            <div class="col-md-4"><span class="text-muted">DSM grid penalty:</span> ₹{{ solar_summary.kpis.dsm_grid_penalty_inr|default_if_none:"Unavailable"|floatformat:0 }}</div>
-        </div>
-        <h3 class="h6 fw-bold">RDS-PP Component Pareto</h3>
-        <div class="table-responsive">
-            <table class="table table-sm table-striped align-middle mb-0">
-                <thead>
-                    <tr>
-                        <th>Component</th>
-                        <th>RDS code</th>
-                        <th>Episodes</th>
-                        <th>Outage days</th>
-                        <th>Generation loss (kWh)</th>
-                        <th>Revenue loss (₹)</th>
-                        <th>DSM penalty (₹)</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    {% for row in solar_summary.component_pareto %}
-                    <tr>
-                        <td>{{ row.component }}</td>
-                        <td>{{ row.rds_code|default:"—" }}</td>
-                        <td>{{ row.episodes }}</td>
-                        <td>{{ row.outage_days }}</td>
-                        <td>{{ row.estimated_gen_loss_kwh|default_if_none:"Unavailable"|floatformat:1 }}</td>
-                        <td>{{ row.revenue_loss_inr|default_if_none:"Unavailable"|floatformat:0 }}</td>
-                        <td>{{ row.dsm_grid_penalty_inr|default_if_none:"Unavailable"|floatformat:0 }}</td>
-                    </tr>
-                    {% empty %}
-                    <tr><td colspan="7" class="text-center text-muted">No classified solar episodes are available.</td></tr>
-                    {% endfor %}
-                </tbody>
-            </table>
-        </div>
-    </div>
-</section>
-{% endif %}
+{% include "solar_analysis_summary.html" %}
 
 <script>
 document.addEventListener("DOMContentLoaded", function () {
@@ -229,7 +135,7 @@ document.addEventListener("DOMContentLoaded", function () {
 
 
 
-
+{% if energy_type != "solar" %}
     {% if btype == "recurrence" %}
     <div class="row row-cols-1 row-cols-sm-2 row-cols-xl-4 g-3 mb-4 recurrence-risk-cards">
         {% for card in risk_cards %}
@@ -246,7 +152,7 @@ document.addEventListener("DOMContentLoaded", function () {
                     <i class="fa-solid fa-circle-check"></i>
                     {% endif %}
                 </div>
-                <div class="risk-tier-label">{{ card.label }}</div>
+                <div class="risk-tier-label">{% if card.style == "critical" %}Critical{% elif card.style == "high" %}High{% elif card.style == "moderate" %}Moderate{% else %}Low{% endif %}</div>
                 <div class="risk-tier-count">{{ card.count }}</div>
                 <div class="risk-tier-caption">{% if energy_type == "solar" %}Assets{% else %}WTGs{% endif %}</div>
             </section>
@@ -266,7 +172,7 @@ document.addEventListener("DOMContentLoaded", function () {
                     <i class="fa-solid fa-bell"></i>
                 </div>
                 <h3>{{ total_alerts }}</h3>
-                <p>{% if btype == "extended" %}Extended Events{% elif btype == "recurrence" %}Events Analyzed{% else %}Total Alerts{% endif %}</p>
+                <p>{% if btype == "extended" %}Long breakdowns{% elif btype == "recurrence" %}Breakdowns reviewed{% else %}Repeat breakdowns{% endif %}</p>
             </div>
         </div>
 
@@ -276,14 +182,17 @@ document.addEventListener("DOMContentLoaded", function () {
                     <i class="fa-solid fa-triangle-exclamation"></i>
                 </div>
                 {% if btype == "extended" %}
-                    <h3>{{ threshold_display }}</h3>
-                    <p>Component Duration Threshold</p>
+                    <h3>{{ management_kpis.recorded_duration_hours|floatformat:1 }}</h3>
+                    <p>Recorded downtime hours</p>
+                    <small class="text-muted">
+                        Average {{ management_kpis.average_duration_hours|default_if_none:"N/A" }} hours per breakdown · {{ threshold_display }} limit
+                    </small>
                 {% elif btype == "recurrence" %}
                     <h3>{{ risk_counts.CRITICAL_RECURRENCE|default:0 }}</h3>
-                    <p>Critical Recurrences</p>
+                    <p>Critical-risk assets</p>
                 {% else %}
-                    <h3>{{ severity_filter|default:"All" }}</h3>
-                    <p>Selected Severity</p>
+                    <h3>{{ management_kpis.average_repeat_gap_days|default_if_none:"N/A" }}</h3>
+                    <p>Average days between repeat breakdowns</p>
                 {% endif %}
             </div>
         </div>
@@ -294,7 +203,7 @@ document.addEventListener("DOMContentLoaded", function () {
                     <i class="fa-solid fa-wind"></i>
                 </div>
                 <h3>{{ affected_wtgs }}</h3>
-                <p>{% if energy_type == "solar" %}Solar assets affected{% else %}WTGs Affected{% endif %}</p>
+                <p>{% if energy_type == "solar" %}Assets affected{% else %}WTGs affected{% endif %}</p>
             </div>
         </div>
 
@@ -308,10 +217,10 @@ document.addEventListener("DOMContentLoaded", function () {
                             </div>
                             {% if most_repetitive_wtg %}
                                 <h3>{% if energy_type == "solar" %}Asset{% else %}WTG{% endif %} {{ most_repetitive_wtg }}</h3>
-                                <p>{% if btype == "extended" %}Extended events{% elif btype == "recurrence" %}Events{% else %}Repetitions{% endif %}: {{ most_repetitions }}</p>
+                                <p>{% if btype == "extended" %}Long breakdowns{% elif btype == "recurrence" %}Breakdowns{% else %}Repeat breakdowns{% endif %}: {{ most_repetitions }}</p>
                             {% else %}
                                 <h3>–</h3>
-                                <p>{% if btype == "extended" %}No Extended Events{% else %}No Repetitive Alerts{% endif %}</p>
+                                <p>{% if btype == "extended" %}No long breakdowns{% else %}No repeat breakdowns{% endif %}</p>
                             {% endif %}
                         </div>
                     </div>
@@ -324,7 +233,7 @@ document.addEventListener("DOMContentLoaded", function () {
                         <i class="fa-solid fa-tower-broadcast"></i>
                     </div>
                     <h3>0</h3>
-                    <p>{% if btype == "extended" %}No Extended Events{% else %}No Repetitive Alerts{% endif %}</p>
+                    <p>{% if btype == "extended" %}No long breakdowns{% else %}No repeat breakdowns{% endif %}</p>
                 </div>
             </div>
         {% endif %}
@@ -338,7 +247,7 @@ document.addEventListener("DOMContentLoaded", function () {
         <div class="col-lg-5">
             <section class="card shadow-lg rounded-4 chart-card h-100">
                 <div class="card-header bg-primary text-white rounded-top-4">
-                    <h5 class="mb-0">{% if energy_type == "solar" %}Asset{% else %}WTG{% endif %} Distribution by Recurrence Risk</h5>
+                    <h5 class="mb-0">Breakdown risk by {% if energy_type == "solar" %}asset{% else %}WTG{% endif %}</h5>
                 </div>
                 <div class="card-body" style="height:360px;">
                     <canvas id="riskTierChart"></canvas>
@@ -348,7 +257,7 @@ document.addEventListener("DOMContentLoaded", function () {
         <div class="col-lg-7">
             <section class="card shadow-lg rounded-4 chart-card h-100">
                 <div class="card-header bg-primary text-white rounded-top-4">
-                    <h5 class="mb-0">{% if energy_type == "solar" %}Asset{% else %}WTG{% endif %} Risk Distribution by OEM / Provider</h5>
+                    <h5 class="mb-0">Breakdown risk by provider</h5>
                 </div>
                 <div class="card-body" style="height:360px;">
                     <canvas id="riskGroupChart"></canvas>
@@ -360,7 +269,7 @@ document.addEventListener("DOMContentLoaded", function () {
         <div class="col-lg-7">
             <section class="card shadow-lg rounded-4 chart-card h-100">
                 <div class="card-header bg-primary text-white rounded-top-4">
-                    <h5 class="mb-0">Top 15 {% if energy_type == "solar" %}Solar Assets{% else %}WTGs{% endif %} at Risk</h5>
+                    <h5 class="mb-0">Highest-risk {% if energy_type == "solar" %}assets{% else %}WTGs{% endif %}</h5>
                     <small>
                         90-day breakdown counts through {{ recurrence_reference_date|default:"the latest available event" }}.
                     </small>
@@ -396,7 +305,7 @@ document.addEventListener("DOMContentLoaded", function () {
         <div class="col-lg-5">
             <section class="card shadow-lg rounded-4 chart-card h-100">
                 <div class="card-header bg-primary text-white rounded-top-4">
-                    <h5 class="mb-0">Top {% if energy_type == "solar" %}Assets{% else %}WTGs{% endif %} by 90-Day Breakdowns</h5>
+                    <h5 class="mb-0">Most breakdowns in the last 90 days</h5>
                 </div>
                 <div class="card-body" style="height:520px;">
                     <canvas id="topWtgChart"></canvas>
@@ -408,8 +317,8 @@ document.addEventListener("DOMContentLoaded", function () {
         <div class="col-lg-7">
             <section class="card shadow-lg rounded-4 chart-card h-100">
                 <div class="card-header bg-primary text-white rounded-top-4">
-                    <h5 class="mb-0">Subsystem Vulnerability by Risk Level</h5>
-                    <small>Distinct at-risk WTGs per subsystem; falls back to system taxonomy when subsystem is unavailable.</small>
+                    <h5 class="mb-0">Breakdowns by component and risk</h5>
+                    <small>Shows the number of affected WTGs for each component.</small>
                 </div>
                 <div class="card-body" style="height:400px;">
                     <canvas id="subsystemRiskChart"></canvas>
@@ -419,7 +328,7 @@ document.addEventListener("DOMContentLoaded", function () {
         <div class="col-lg-5">
             <section class="card shadow-lg rounded-4 chart-card h-100">
                 <div class="card-header bg-primary text-white rounded-top-4">
-                    <h5 class="mb-0">Recurrence Risk Profile by Rolling Window</h5>
+                    <h5 class="mb-0">Breakdowns across time periods</h5>
                 </div>
                 <div class="card-body" style="height:400px;">
                     <canvas id="recurrenceProfileChart"></canvas>
@@ -433,19 +342,75 @@ document.addEventListener("DOMContentLoaded", function () {
     {{ subsystem_risk_data|json_script:"subsystem-risk-data" }}
     {{ recurrence_profile_data|json_script:"recurrence-profile-data" }}
     {% else %}
-    <div class="card shadow-lg rounded-4 mb-5 chart-card">
-        <div class="card-header bg-primary text-white rounded-top-4 d-flex justify-content-between align-items-center">
-            <h5 class="mb-0">{% if btype == "extended" %}Extended Breakdown Events by {% if energy_type == "solar" %}Asset{% else %}WTG{% endif %}{% elif btype == "recurrence" %}Recurrence Risk Events by {% if energy_type == "solar" %}Asset{% else %}WTG{% endif %}{% else %}Repetitive Breakdown Chart{% endif %}</h5>
+    <section class="management-overview mb-5">
+        <div class="d-flex flex-wrap justify-content-between align-items-end mb-3">
+            <div>
+                <h2 class="h4 fw-bold mb-1">Breakdown summary</h2>
+                <p class="text-muted mb-0">Charts show results for the selected filters.</p>
+            </div>
+            {% if btype == "extended" %}
+            <small class="text-muted">Consecutive same-reason wind rows are combined; recorded hours are summed per episode.</small>
+            {% endif %}
         </div>
-        <div class="card-body" style="height:360px;">
-            <canvas id="breakChart"></canvas>
+        {% if total_alerts %}
+        <div class="row g-4">
+            <div class="col-xl-7">
+                <section class="card shadow-lg rounded-4 chart-card h-100">
+                    <div class="card-header bg-primary text-white rounded-top-4">
+                        <h3 class="h6 mb-0">Breakdowns by month</h3>
+                    </div>
+                    <div class="card-body" style="height:340px;">
+                        <canvas id="managementTrendChart"></canvas>
+                    </div>
+                </section>
+            </div>
+            <div class="col-xl-5">
+                <section class="card shadow-lg rounded-4 chart-card h-100">
+                    <div class="card-header bg-primary text-white rounded-top-4">
+                        <h3 class="h6 mb-0">WTGs with most {% if btype == "extended" %}downtime hours{% else %}repeat breakdowns{% endif %}</h3>
+                    </div>
+                    <div class="card-body" style="height:340px;">
+                        <canvas id="managementAssetChart"></canvas>
+                    </div>
+                </section>
+            </div>
+            <div class="col-xl-7">
+                <section class="card shadow-lg rounded-4 chart-card h-100">
+                    <div class="card-header bg-primary text-white rounded-top-4">
+                        <h3 class="h6 mb-0">Components with most {% if btype == "extended" %}downtime hours{% else %}repeat breakdowns{% endif %}</h3>
+                    </div>
+                    <div class="card-body" style="height:340px;">
+                        <canvas id="managementComponentChart"></canvas>
+                    </div>
+                </section>
+            </div>
+            <div class="col-xl-5">
+                <section class="card shadow-lg rounded-4 chart-card h-100">
+                    <div class="card-header bg-primary text-white rounded-top-4">
+                        <h3 class="h6 mb-0">{% if btype == "extended" %}Breakdowns by duration{% else %}Breakdowns by severity{% endif %}</h3>
+                    </div>
+                    <div class="card-body" style="height:340px;">
+                        <canvas id="managementProfileChart"></canvas>
+                    </div>
+                </section>
+            </div>
         </div>
-    </div>
+        {% else %}
+        <div class="alert alert-light border text-center text-muted mb-0">
+            No breakdowns match the selected filters, so there is no chart data to display.
+        </div>
+        {% endif %}
+    </section>
+    {{ management_monthly_data|json_script:"management-monthly-data" }}
+    {{ management_asset_data|json_script:"management-asset-data" }}
+    {{ management_component_data|json_script:"management-component-data" }}
+    {{ management_severity_data|json_script:"management-severity-data" }}
+    {{ management_duration_data|json_script:"management-duration-data" }}
     {% endif %}
 
     {% if btype != "recurrence" %}
     <!-- ALERTS -->
-<h3 class="fw-bold mb-3 alerts-title text-center">{% if btype == "recurrence" %}Recurrence Risk Events{% else %}Recent Alerts{% endif %}</h3>
+<h3 class="fw-bold mb-3 alerts-title text-center">{% if btype == "extended" %}Extended breakdown entries{% else %}Repetitive breakdown entries{% endif %}</h3>
 <script>
 function sendBreakdownEmail() {
     fetch("/customer/email_breakdown_alerts/", {
@@ -467,127 +432,95 @@ function sendBreakdownEmail() {
 
 <div class="text-end mt-2 mb-2">
     <button onclick="sendBreakdownEmail()" class="btn btn-success px-4 py-2">
-        <i class="fa fa-envelope"></i> Email These Alerts
+        <i class="fa fa-envelope"></i> Email These Breakdowns
     </button>
 </div>
 
-<div class="row g-4" id="alertsContainer">
-
-    {% for a in alerts %}
-    <div class="col-md-4 alert-item alert-box {% if forloop.counter > 6 %}hidden-alert{% endif %}">
-        <div class="alert-card shadow-sm {% if a.is_extended %}sev-high{% else %}sev-{{ a.severity|lower }}{% endif %}">
-            <div class="d-flex justify-content-between align-items-center mb-2">
-                <span class="fw-bold text-primary">WTG {{ a.machine }}</span>
-
-                {% if btype == "recurrence" %}
-                    <span class="sev-badge {% if a.risk_tier == 'CRITICAL_RECURRENCE' %}sev-critical{% elif a.risk_tier == 'HIGH_RECURRENCE_RISK' %}sev-high{% elif a.risk_tier == 'MODERATE_RECURRENCE' %}sev-medium{% else %}sev-low{% endif %}">
-                        {{ a.risk_label }}
-                    </span>
-                {% elif a.is_extended %}
-                    <span class="sev-badge sev-high">
-                        {% if a.threshold_mode == "duration" %}{{ a.threshold_label }} Reached{% else %}P90 Exceeded{% endif %}
-                    </span>
-                {% elif a.severity == "Critical" %}
-                    <span class="sev-badge sev-critical">Critical</span>
-                {% elif a.severity == "High" %}
-                    <span class="sev-badge sev-high">High</span>
-                {% elif a.severity == "Medium" %}
-                    <span class="sev-badge sev-medium">Medium</span>
+<div class="table-responsive">
+    <table class="table table-hover table-striped align-middle bg-white">
+        <thead class="table-light">
+            {% if btype == "extended" %}
+            <tr>
+                <th>#</th>
+                <th>WTG / Asset</th>
+                <th>Provider</th>
+                <th>Component</th>
+                <th>Start date</th>
+                <th>End date</th>
+                <th>Duration (h)</th>
+                <th>Threshold (h)</th>
+                <th>Above threshold (h)</th>
+            </tr>
+            {% else %}
+            <tr>
+                <th>#</th>
+                <th>WTG / Asset</th>
+                <th>Provider</th>
+                <th>Breakdown details</th>
+                <th>Date</th>
+                <th>Previous occurrence</th>
+                <th>Gap (days)</th>
+                <th>Match score</th>
+                <th>Severity</th>
+            </tr>
+            {% endif %}
+        </thead>
+        <tbody>
+            {% for a in alerts %}
+            <tr>
+                <td>{{ forloop.counter0|add:alert_page_obj.start_index }}</td>
+                <td class="fw-semibold">{{ a.machine }}</td>
+                <td>{{ a.provider_label|default:"—" }}</td>
+                {% if btype == "extended" %}
+                <td>{{ a.component }}</td>
+                <td>{{ a.date }}</td>
+                <td>{{ a.end_date|default:a.date }}</td>
+                <td>{{ a.duration_hours|floatformat:1 }}</td>
+                <td>
+                    {% if a.threshold_mode == "duration" %}
+                    {{ a.threshold_hours|floatformat:1 }}
+                    {% else %}
+                    {{ a.p90_hours|floatformat:1 }}
+                    {% endif %}
+                </td>
+                <td>{{ a.excess_hours|floatformat:1 }}</td>
                 {% else %}
-                    <span class="sev-badge sev-low">Low</span>
+                <td>
+                    {{ a.message }}
+                    {% if a.rds_code or a.system_name or a.subsystem_name or a.standard_component %}
+                    <div class="small text-muted">
+                        {% if a.rds_code %}{{ a.rds_code }}{% endif %}
+                        {% if a.system_name %} · {{ a.system_name }}{% endif %}
+                        {% if a.subsystem_name %} / {{ a.subsystem_name }}{% endif %}
+                        {% if a.standard_component %} - {{ a.standard_component }}{% endif %}
+                    </div>
+                    {% endif %}
+                </td>
+                <td>{{ a.date }}</td>
+                <td>{{ a.previous_date|default:"—" }}</td>
+                <td>{{ a.day_gap|default:"—" }}</td>
+                <td>{{ a.similarity|floatformat:2 }}</td>
+                <td>{{ a.severity }}</td>
                 {% endif %}
-            </div>
-
-            {% if btype == "recurrence" %}
-            <div class="small text-muted mb-2">
-                OEM / Provider: {{ a.provider_label }}
-                · Site: {{ a.site_label }}
-                · State: {{ a.state_label }}
-            </div>
-            {% elif a.provider_label %}
-            <div class="small text-muted mb-2">
-                OEM / Provider: {{ a.provider_label }}
-            </div>
-            {% endif %}
-            <div class="alert-msg text-dark">{{ a.message }}</div>
-            {% if btype == "recurrence" %}
-            <div class="small text-muted mt-2">
-                Failure #{{ a.cumulative_failure_count }}
-                · 30d: {{ a.failures_last_30d }}
-                · 90d: {{ a.failures_last_90d }}
-                · 365d: {{ a.failures_last_365d }}
-                {% if a.tbf_days != None %}· TBF: {{ a.tbf_days }} days{% endif %}
-                {% if a.mtbf_days != None %}· MTBF: {{ a.mtbf_days }} days{% endif %}
-            </div>
-            {% endif %}
-            {% if a.is_extended %}
-            <div class="small text-muted mt-2">
-                Component: {{ a.component }}
-                {% if a.duration_hours %}
-                · Duration: {{ a.duration_hours }} h
-                {% if a.threshold_mode == "duration" %}
-                · Duration threshold: {{ a.threshold_hours }} h
-                {% else %}
-                · Component P90: {{ a.p90_hours }} h
-                {% endif %}
-                · Above threshold: {{ a.excess_hours }} h
-                {% endif %}
-            </div>
-            {% endif %}
-            {% if a.rds_code or a.system_name or a.subsystem_name or a.standard_component %}
-            <div class="small text-muted mt-2">
-                {% if a.rds_code %}<span>{{ a.rds_code }}</span>{% endif %}
-                {% if a.system_name %}<span>{{ a.system_name }}</span>{% endif %}
-                {% if a.subsystem_name %}<span> / {{ a.subsystem_name }}</span>{% endif %}
-                {% if a.standard_component %}<span> - {{ a.standard_component }}</span>{% endif %}
-            </div>
-            {% endif %}
-
-            <div class="alert-footer mt-3">
-                <span><i class="fa-solid fa-calendar-day"></i> {{ a.date }}</span>
-                {% if btype == "recurrence" %}
-                <span class="text-muted">{{ a.risk_tier }}</span>
-                {% elif not a.is_extended %}
-                <span class="text-muted">sim: {{ a.similarity|floatformat:2 }}</span>
-                {% endif %}
-            </div>
-        </div>
-    </div>
-    {% empty %}
-    <p class="text-center text-muted">No alerts for selected filters.</p>
-    {% endfor %}
-
+            </tr>
+            {% empty %}
+            <tr>
+                <td colspan="9" class="text-center text-muted py-4">
+                    No breakdowns match the selected filters.
+                </td>
+            </tr>
+            {% endfor %}
+        </tbody>
+    </table>
 </div>
-<script>
-document.addEventListener("DOMContentLoaded", function () {
-
-    const btn = document.getElementById("toggleAlertsBtn");
-    if (!btn) return;
-
-    let expanded = false;
-
-    btn.addEventListener("click", function () {
-        expanded = !expanded;
-
-        document.querySelectorAll(".hidden-alert").forEach(el => {
-            el.style.display = expanded ? "block" : "none";
-        });
-
-        btn.textContent = expanded ? "Show Less" : "View All";
-    });
-});
-</script>
-
-<!-- Toggle Button -->
-<div class="text-center mt-3">
-    {% if alerts|length > 6 %}
-    <button id="toggleAlertsBtn" class="btn btn-outline-primary px-4 py-2" style="border-radius:10px;">
-        View All
-    </button>
-    {% endif %}
-</div>
+{% if alert_page_obj and alert_page_obj.paginator.count %}
+<p class="small text-muted text-center mt-3">
+    Showing {{ alert_page_obj.start_index }}&ndash;{{ alert_page_obj.end_index }}
+    of {{ alert_page_obj.paginator.count }} entries
+</p>
+{% endif %}
 {% if alert_page_obj and alert_page_obj.paginator.num_pages > 1 %}
-<nav class="mt-4" aria-label="Alert pages">
+<nav class="mt-4" aria-label="Breakdown pages">
     <ul class="pagination justify-content-center">
         {% if alert_page_obj.has_previous %}
         <li class="page-item">
@@ -635,10 +568,6 @@ document.addEventListener("DOMContentLoaded", function () {
         70% { box-shadow: 0 0 0 10px rgba(0, 0, 0, 0); }
         100% { box-shadow: 0 0 0 0 rgba(0, 0, 0, 0); }
     }
-.hidden-alert {
-    display: none;
-}
-
     /* Apply Animations */
     .page-title { animation: fadeInDown 0.6s ease-out; }
     .page-subtitle { animation: fadeInDown 0.8s ease-out; }
@@ -646,8 +575,6 @@ document.addEventListener("DOMContentLoaded", function () {
     .kpi-card { animation: slideInUp 0.8s ease-out both; }
     .chart-card { animation: slideInUp 0.9s ease-out both; }
     .alerts-title { animation: slideInUp 1.0s ease-out both;text-align: center !important; }
-    .alert-item { animation: slideInUp 1.1s ease-out both; }
-
     /* Staggered animation delays for filters */
     .filter-item:nth-child(1) { animation-delay: 0.1s; }
     .filter-item:nth-child(2) { animation-delay: 0.2s; }
@@ -908,11 +835,17 @@ document.addEventListener("DOMContentLoaded", function () {
         MODERATE_RECURRENCE: "#fdb022",
         NORMAL: "#12b76a"
     };
+    const riskNames = {
+        CRITICAL_RECURRENCE: "Critical",
+        HIGH_RECURRENCE_RISK: "High",
+        MODERATE_RECURRENCE: "Moderate",
+        NORMAL: "Low"
+    };
 
     new Chart(document.getElementById("riskTierChart"), {
         type: "doughnut",
         data: {
-            labels: riskTierData.map(item => item.label),
+            labels: riskTierData.map(item => riskNames[item.key] || item.label),
             datasets: [{
                 data: riskTierData.map(item => item.count),
                 backgroundColor: riskTierData.map(item => riskColors[item.key]),
@@ -927,7 +860,7 @@ document.addEventListener("DOMContentLoaded", function () {
                 legend: { position: "bottom" },
                 tooltip: {
                     callbacks: {
-                        label: context => `${context.label}: ${context.parsed} WTGs`
+                        label: context => `${context.label}: ${context.parsed} {% if energy_type == "solar" %}assets{% else %}WTGs{% endif %}`
                     }
                 }
             }
@@ -939,7 +872,7 @@ document.addEventListener("DOMContentLoaded", function () {
         data: {
             labels: riskGroupData.map(item => item.label),
             datasets: riskTierData.map(tier => ({
-                label: tier.label,
+                label: riskNames[tier.key] || tier.label,
                 data: riskGroupData.map(item => item[tier.key]),
                 backgroundColor: riskColors[tier.key],
                 borderRadius: 4
@@ -952,13 +885,13 @@ document.addEventListener("DOMContentLoaded", function () {
                 legend: { position: "bottom" },
                 tooltip: {
                     callbacks: {
-                        label: context => `${context.dataset.label}: ${context.parsed.y} WTGs`
+                        label: context => `${context.dataset.label}: ${context.parsed.y} {% if energy_type == "solar" %}assets{% else %}WTGs{% endif %}`
                     }
                 }
             },
             scales: {
-                x: { stacked: true, grid: { display: false } },
-                y: { stacked: true, beginAtZero: true, ticks: { precision: 0 } }
+                x: { stacked: true, grid: { display: false }, title: { display: true, text: "Provider" } },
+                y: { stacked: true, beginAtZero: true, ticks: { precision: 0 }, title: { display: true, text: "{% if energy_type == "solar" %}Assets{% else %}WTGs{% endif %}" } }
             }
         }
     });
@@ -968,7 +901,7 @@ document.addEventListener("DOMContentLoaded", function () {
         data: {
             labels: topWtgData.map(item => `${item.site} / ${item.wtg}`),
             datasets: [{
-                label: "Breakdowns in past 90 days",
+                label: "Breakdowns",
                 data: topWtgData.map(item => item.breakdowns_90d),
                 backgroundColor: topWtgData.map(item => riskColors[item.risk_tier]),
                 borderRadius: 4
@@ -980,8 +913,8 @@ document.addEventListener("DOMContentLoaded", function () {
             maintainAspectRatio: false,
             plugins: { legend: { display: false } },
             scales: {
-                x: { beginAtZero: true, ticks: { precision: 0 } },
-                y: { grid: { display: false } }
+                x: { beginAtZero: true, ticks: { precision: 0 }, title: { display: true, text: "Breakdowns" } },
+                y: { grid: { display: false }, title: { display: true, text: "WTG" } }
             }
         }
     });
@@ -1006,8 +939,8 @@ document.addEventListener("DOMContentLoaded", function () {
             maintainAspectRatio: false,
             plugins: { legend: { position: "bottom" } },
             scales: {
-                x: { stacked: true, grid: { display: false } },
-                y: { stacked: true, beginAtZero: true, ticks: { precision: 0 } }
+                x: { stacked: true, grid: { display: false }, title: { display: true, text: "Component" } },
+                y: { stacked: true, beginAtZero: true, ticks: { precision: 0 }, title: { display: true, text: "{% if energy_type == "solar" %}Assets{% else %}WTGs{% endif %}" } }
             }
         }
     });
@@ -1017,7 +950,7 @@ document.addEventListener("DOMContentLoaded", function () {
         data: {
             labels: recurrenceProfileData.map(item => item.label),
             datasets: [{
-                label: "Distinct WTGs",
+                label: "{% if energy_type == "solar" %}Assets{% else %}WTGs{% endif %}",
                 data: recurrenceProfileData.map(item => item.count),
                 backgroundColor: ["#f79009", "#d92d20", "#fdb022", "#6941c6"],
                 borderRadius: 4
@@ -1029,78 +962,124 @@ document.addEventListener("DOMContentLoaded", function () {
             indexAxis: "y",
             plugins: { legend: { display: false } },
             scales: {
-                x: { beginAtZero: true, ticks: { precision: 0 } },
-                y: { grid: { display: false } }
+                x: { beginAtZero: true, ticks: { precision: 0 }, title: { display: true, text: "{% if energy_type == "solar" %}Assets{% else %}WTGs{% endif %}" } },
+                y: { grid: { display: false }, title: { display: true, text: "Time period" } }
             }
         }
     });
 {% else %}
-    const chartData = {{ chart_data|safe }};
-    const ctx = document.getElementById("breakChart").getContext("2d");
+    const monthlyData = JSON.parse(document.getElementById("management-monthly-data").textContent);
+    const assetData = JSON.parse(document.getElementById("management-asset-data").textContent);
+    const componentData = JSON.parse(document.getElementById("management-component-data").textContent);
+    const profileData = {% if btype == "extended" %}JSON.parse(document.getElementById("management-duration-data").textContent){% else %}JSON.parse(document.getElementById("management-severity-data").textContent){% endif %};
+    const extendedView = {% if btype == "extended" %}true{% else %}false{% endif %};
+    const chartColors = ["#2563eb", "#0f766e", "#d97706", "#7c3aed", "#dc2626", "#0891b2", "#4d7c0f", "#c026d3", "#ea580c", "#475569"];
+    const rankingChartOptions = () => ({
+        indexAxis: "y",
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: {
+            legend: { display: false },
+            tooltip: { displayColors: false }
+        },
+        scales: {
+            x: {
+                beginAtZero: true,
+                grid: { color: "#eef2f7" },
+                ticks: { precision: 0 },
+                title: {
+                    display: true,
+                    text: extendedView ? "Downtime (hours)" : "Repeat breakdowns"
+                }
+            },
+            y: { grid: { display: false } }
+        }
+    });
 
-    // Create Gradient
-    const gradient = ctx.createLinearGradient(0, 0, 0, 360);
-    gradient.addColorStop(0, 'rgba(78, 168, 222, 0.8)');   // #4ea8de
-    gradient.addColorStop(1, 'rgba(78, 168, 222, 0.2)');
+    if (document.getElementById("managementTrendChart")) {
+    new Chart(document.getElementById("managementTrendChart"), {
+        type: "line",
+        data: {
+            labels: monthlyData.map(item => item.label),
+            datasets: [{
+                label: "Breakdowns",
+                data: monthlyData.map(item => item.count),
+                borderColor: "#2563eb",
+                backgroundColor: "rgba(37, 99, 235, 0.14)",
+                fill: true,
+                tension: 0.25,
+                pointRadius: 3
+            }]
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            plugins: { legend: { display: false } },
+            scales: {
+                x: { grid: { display: false }, title: { display: true, text: "Month" } },
+                y: { beginAtZero: true, ticks: { precision: 0 }, grid: { color: "#eef2f7" }, title: { display: true, text: "Breakdowns" } }
+            }
+        }
+    });
 
-    new Chart(ctx, {
+    const assetValues = assetData.map(item => extendedView ? item.hours : item.count);
+    new Chart(document.getElementById("managementAssetChart"), {
         type: "bar",
         data: {
-            labels: Object.keys(chartData),
+            labels: assetData.map(item => item.label),
             datasets: [{
-                label: {% if btype == "extended" %}"Extended events"{% elif btype == "recurrence" %}"Recurrence risk events"{% else %}"Repetitions"{% endif %},
-                data: Object.values(chartData),
-                backgroundColor: gradient, // Use gradient
-                borderColor: "#3a8cc7",
-                borderWidth: 2,
-                borderRadius: 6,
-                hoverBackgroundColor: "#3a8cc7"
+                label: extendedView ? "Downtime (hours)" : "Repeat breakdowns",
+                data: assetValues,
+                backgroundColor: chartColors[0],
+                borderRadius: 4
+            }]
+        },
+        options: rankingChartOptions()
+    });
+
+    const componentValues = componentData.map(item => extendedView ? item.hours : item.count);
+    new Chart(document.getElementById("managementComponentChart"), {
+        type: "bar",
+        data: {
+            labels: componentData.map(item => item.label),
+            datasets: [{
+                label: extendedView ? "Downtime (hours)" : "Repeat breakdowns",
+                data: componentValues,
+                backgroundColor: chartColors[1],
+                borderRadius: 4
+            }]
+        },
+        options: rankingChartOptions()
+    });
+
+    new Chart(document.getElementById("managementProfileChart"), {
+        type: "doughnut",
+        data: {
+            labels: profileData.map(item => item.label),
+            datasets: [{
+                data: profileData.map(item => item.count),
+                backgroundColor: chartColors,
+                borderColor: "#fff",
+                borderWidth: 2
             }]
         },
         options: {
             responsive: true,
             maintainAspectRatio: false,
             plugins: {
-                legend: { display: false },
+                legend: { position: "bottom" },
                 tooltip: {
-                    backgroundColor: "#2c3e50",
-                    titleColor: "#ffffff",
-                    bodyColor: "#ffffff",
-                    cornerRadius: 6,
-                    displayColors: false,
                     callbacks: {
-                        label: ctx => {% if btype == "extended" %}`Extended events: ${ctx.parsed.y}`{% elif btype == "recurrence" %}`Recurrence risk events: ${ctx.parsed.y}`{% else %}`Repetitions: ${ctx.parsed.y}`{% endif %}
+                        label: context => `${context.label}: ${context.parsed} {% if btype == "extended" %}outages{% else %}breakdowns{% endif %}`
                     }
                 }
-            },
-            scales: {
-                y: { 
-                    beginAtZero: true, 
-                    grid: { color: "#eef2f7" },
-                    ticks: {
-                        stepSize: 1,
-                        color: "#6c757d"
-                    }
-                },
-                x: { 
-                    grid: { display: false },
-                    ticks: {
-                        color: "#6c757d"
-                    }
-                }
-            },
-            animation: { 
-                duration: 1200, 
-                easing: "easeOutQuart" 
-            },
-            interaction: {
-                mode: 'index',
-                intersect: false
             }
         }
     });
+    }
 {% endif %}
 </script>
 {% include 'fotter.html' %}
 
+{% endif %}
 {% endblock %}

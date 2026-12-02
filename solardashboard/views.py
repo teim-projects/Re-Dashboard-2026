@@ -2,6 +2,7 @@ from django.shortcuts import render
 
 # Create your views here.
 def solar_dashboard(request):
+    request.session["selected_energy_type"] = "solar"
     return render(request, 'solar_dashboard.html')  # Solar Dashboard
 from django.shortcuts import render
 from django.db import connection
@@ -1057,7 +1058,9 @@ def _norm(txt):
 # ---------------------------------------------------
 # PAGE VIEW
 # ---------------------------------------------------
+@login_required
 def solar_weather_breakdown_dashboard(request):
+    request.session["selected_energy_type"] = "solar"
     return render(request, "solar_weather_breakdown_dashboard.html")
 from django.http import JsonResponse
 from django.db import connection
@@ -1093,14 +1096,33 @@ def _safe(col):
     return f"`{col}`" if col else "NULL"
 
 
+def _first_nonempty_sql(col_map, *candidates):
+    columns = list(dict.fromkeys(
+        col_map[candidate.lower()]
+        for candidate in candidates
+        if candidate.lower() in col_map
+    ))
+    expressions = [
+        f"NULLIF(TRIM(`{column}`), '')"
+        for column in columns
+    ]
+    if not expressions:
+        return "NULL"
+    if len(expressions) == 1:
+        return expressions[0]
+    return f"COALESCE({', '.join(expressions)})"
+
+
+def _weather_site_key(value):
+    return re.sub(r"[^a-z0-9]+", "", str(value or "").casefold())
+
+
 # ---------------------------------------------------
 # API
 # ---------------------------------------------------
 @login_required
 def api_weather_breakdown(request):
-
     username = request.user.username.lower()
-
     site  = request.GET.get("site")
     year  = request.GET.get("year")
     month = request.GET.get("month")
@@ -1110,47 +1132,89 @@ def api_weather_breakdown(request):
         cursor.execute("SHOW TABLES;")
         tables = [r[0] for r in cursor.fetchall()]
 
-    solar_tables = [
+    user_solar_tables = [
         t for t in tables
         if t.lower().startswith(f"{username}_")
-        and t.lower().endswith("_solar")
+        and (
+            t.lower().endswith("_solar")
+            or t.lower().endswith("_solar_breakdowndata")
+        )
+    ]
+    generation_tables = [
+        table for table in user_solar_tables
+        if table.lower().endswith("_solar")
+    ]
+    breakdown_tables = [
+        table for table in user_solar_tables
+        if table.lower().endswith("_solar_breakdowndata")
     ]
 
-    rows = []
+    generation_rows = []
+    breakdown_rows = []
     all_sites, all_years, all_months = set(), set(), set()
-
     weather_sum = defaultdict(float)
     breakdown_count = defaultdict(int)
-
-    # ✅ KPI totals in hours
     gf_total = fm_total = s_total = u_total = 0.0
 
-    for table in solar_tables:
-
+    def read_table_rows(table, is_breakdown):
         with connection.cursor() as cursor:
             cursor.execute(f"SHOW COLUMNS FROM `{table}`;")
             cols = [c[0] for c in cursor.fetchall()]
         col_map = {c.lower(): c for c in cols}
 
-        date_col = _pick(col_map, "date", "reading_date", "day")
-        site_col = _pick(col_map, "site", "sitename", "location")
-        gen_col  = _pick(col_map, "generation_hours", "generation", "daily_generation")
-        weather_col   = _pick(col_map, "weather_condition", "weather")
-        breakdown_col = _pick(col_map, "breakdown_details", "breakdown")
-
-        gf_col = _pick(col_map, "gf", "grid_failure")
-        fm_col = _pick(col_map, "fm", "forced_maintenance")
-        s_col  = _pick(col_map, "s", "shutdown")
-        u_col  = _pick(col_map, "u", "unknown")
+        date_col = _pick(
+            col_map, "gen_date", "date", "reading_date", "generation_date",
+            "event_date", "day",
+        )
+        site_sql = _first_nonempty_sql(
+            col_map, "site", "site_name", "sitename", "location",
+            "parent_site", "loc_no",
+        )
+        weather_site_sql = _first_nonempty_sql(
+            col_map, "parent_site", "loc_no", "location", "site",
+            "site_name", "sitename",
+        )
+        gen_col = _pick(
+            col_map, "generation_hours", "gen_hours", "generation",
+            "daily_generation",
+        ) if not is_breakdown else None
+        weather_col = _pick(
+            col_map, "weather", "weather_condition", "weather_type",
+            "condition",
+        )
+        breakdown_col = _pick(
+            col_map, "breakdown_remarks", "breakdown_details",
+            "unnamed_19", "breakdown",
+        )
+        category_cols = {
+            "gf": _pick(col_map, "gf", "grid_failure", "event_category_gf"),
+            "fm": _pick(col_map, "fm", "forced_maintenance", "event_category_fm"),
+            "s": _pick(col_map, "s", "shutdown", "event_category_s"),
+            "u": _pick(col_map, "u", "unknown", "event_category_u"),
+        }
+        event_category_col = _pick(col_map, "event_category")
+        event_category_source_col = _pick(col_map, "event_category_source")
+        event_duration_cols = [
+            column
+            for column in (
+                _pick(col_map, "capacity_weighted_hrs"),
+                _pick(col_map, "duration_hrs"),
+                _pick(col_map, "actual_equipment_hrs"),
+            )
+            if column
+        ]
+        if len(event_duration_cols) > 1:
+            event_duration_sql = (
+                f"COALESCE({', '.join(_safe(column) for column in event_duration_cols)})"
+            )
+        elif event_duration_cols:
+            event_duration_sql = _safe(event_duration_cols[0])
+        else:
+            event_duration_sql = "NULL"
 
         if not date_col:
-            continue
-
+            return []
         conditions, params = [], []
-
-        if site and site_col:
-            conditions.append(f"`{site_col}`=%s")
-            params.append(site)
         if year:
             conditions.append(f"YEAR(`{date_col}`)=%s")
             params.append(year)
@@ -1162,64 +1226,157 @@ def api_weather_breakdown(request):
             params.append(day)
 
         where = "WHERE " + " AND ".join(conditions) if conditions else ""
+        select_cols = [
+            f"`{date_col}` AS dt",
+            f"{site_sql} AS site",
+            f"{weather_site_sql} AS weather_site",
+            f"{_safe(gen_col)} AS gen",
+            f"{_safe(weather_col)} AS weather",
+            f"{_safe(breakdown_col)} AS breakdown",
+            *(
+                f"{_safe(category_cols[key])} AS {key}"
+                for key in ("gf", "fm", "s", "u")
+            ),
+            f"{_safe(event_category_col)} AS event_category",
+            f"{_safe(event_category_source_col)} AS event_category_source",
+            f"{event_duration_sql} AS event_duration",
+        ]
+        query = (
+            f"SELECT {', '.join(select_cols)} FROM `{table}` {where}"
+        )
+        with connection.cursor() as cursor:
+            cursor.execute(query, params)
+            data_rows = cursor.fetchall()
+            description = [column[0].lower() for column in cursor.description]
+        return [dict(zip(description, row)) for row in data_rows]
 
-        # ---------- Data for charts ----------
-        q = f"""
-            SELECT 
-                `{date_col}` AS dt,
-                `{site_col}` AS site,
-                `{gen_col}` AS gen,
-                {_safe(weather_col)}   AS weather,
-                {_safe(breakdown_col)} AS breakdown
-            FROM `{table}` {where};
-        """
+    for table in generation_tables:
+        generation_rows.extend(read_table_rows(table, is_breakdown=False))
+    for table in breakdown_tables:
+        breakdown_rows.extend(read_table_rows(table, is_breakdown=True))
 
-        # ---------- KPI aggregation in SQL ----------
-        kpi_q = f"""
-            SELECT
-                SUM(TIME_TO_SEC({_safe(gf_col)}))/3600,
-                SUM(TIME_TO_SEC({_safe(fm_col)}))/3600,
-                SUM(TIME_TO_SEC({_safe(s_col)}))/3600,
-                SUM(TIME_TO_SEC({_safe(u_col)}))/3600
-            FROM `{table}` {where};
-        """
+    if site:
+        selected_site_key = _weather_site_key(site)
+        matching_generation_rows = [
+            row for row in generation_rows
+            if selected_site_key in {
+                _weather_site_key(row.get("site")),
+                _weather_site_key(row.get("weather_site")),
+            }
+        ]
+        related_site_keys = {selected_site_key}
+        for row in matching_generation_rows:
+            related_site_keys.update({
+                _weather_site_key(row.get("site")),
+                _weather_site_key(row.get("weather_site")),
+            })
+        generation_rows = matching_generation_rows
+        breakdown_rows = [
+            row for row in breakdown_rows
+            if related_site_keys.intersection({
+                _weather_site_key(row.get("site")),
+                _weather_site_key(row.get("weather_site")),
+            })
+        ]
 
-        try:
-            with connection.cursor() as cursor:
-                cursor.execute(q, params)
-                data_rows = cursor.fetchall()
-                desc = [d[0].lower() for d in cursor.description]
-
-                cursor.execute(kpi_q, params)
-                kpi_vals = cursor.fetchone()
-        except Exception:
+    for row in generation_rows + breakdown_rows:
+        date_val = _parse_date(row.get("dt"))
+        if not date_val:
             continue
+        site_value = row.get("site")
+        if not str(site_value or "").strip():
+            site_value = row.get("weather_site")
+        site_val = str(site_value or "Unknown").strip() or "Unknown"
+        all_sites.add(site_val)
+        all_years.add(date_val.year)
+        all_months.add(date_val.month)
 
-        if kpi_vals:
-            gf_total += float(kpi_vals[0] or 0)
-            fm_total += float(kpi_vals[1] or 0)
-            s_total  += float(kpi_vals[2] or 0)
-            u_total  += float(kpi_vals[3] or 0)
+    weather_by_site_date = defaultdict(lambda: defaultdict(int))
+    weather_by_date = defaultdict(lambda: defaultdict(int))
+    for row in breakdown_rows:
+        date_val = _parse_date(row.get("dt"))
+        weather = _norm(row.get("weather"))
+        if date_val and weather:
+            weather_by_site_date[
+                (_weather_site_key(row.get("weather_site")), date_val)
+            ][weather] += 1
+            weather_by_date[date_val][weather] += 1
 
-        for row in data_rows:
-            r = dict(zip(desc, row))
-            date_val = _parse_date(r.get("dt"))
+    has_generation_hours = any(
+        row.get("gen") is not None and str(row.get("gen")).strip()
+        for row in generation_rows
+    )
+    has_event_hours = any(
+        row.get("event_duration") is not None
+        and str(row.get("event_duration")).strip()
+        for row in breakdown_rows
+    )
+    weather_metric = (
+        "generation_hours"
+        if has_generation_hours
+        else "breakdown_hours" if has_event_hours else "events"
+    )
+
+    if has_generation_hours:
+        for row in generation_rows:
+            date_val = _parse_date(row.get("dt"))
             if not date_val:
                 continue
+            site_key = _weather_site_key(row.get("weather_site"))
+            weather = _norm(row.get("weather"))
+            if not weather:
+                site_weather = weather_by_site_date.get((site_key, date_val), {})
+                if site_weather:
+                    weather = max(site_weather, key=site_weather.get)
+                else:
+                    date_weather = weather_by_date.get(date_val, {})
+                    if len(date_weather) == 1:
+                        weather = next(iter(date_weather))
+            weather_sum[weather or "Unknown"] += _to_hours(row.get("gen"))
+    else:
+        for row in breakdown_rows:
+            weather = _norm(row.get("weather"))
+            if not weather:
+                continue
+            weather_sum[weather] += (
+                _to_hours(row.get("event_duration"))
+                if has_event_hours
+                else 1
+            )
 
-            site_val = r.get("site") or "Unknown"
+    breakdown_source_rows = breakdown_rows or generation_rows
+    for row in breakdown_source_rows:
+        breakdown = _norm(row.get("breakdown"))
+        if breakdown:
+            breakdown_count[breakdown] += 1
 
-            gen_val = float(r.get("gen") or 0)
-            w = _norm(r.get("weather") or "Unknown")
-            b = _norm(r.get("breakdown"))
+        raw_category_hours = {
+            category: _to_hours(row.get(category))
+            for category in ("gf", "fm", "s", "u")
+        }
+        if any(hours > 0 for hours in raw_category_hours.values()):
+            gf_total += raw_category_hours["gf"]
+            fm_total += raw_category_hours["fm"]
+            s_total += raw_category_hours["s"]
+            u_total += raw_category_hours["u"]
+            continue
 
-            weather_sum[w] += gen_val
-            if b:
-                breakdown_count[b] += 1
-
-            all_sites.add(str(site_val))
-            all_years.add(date_val.year)
-            all_months.add(date_val.month)
+        category_source = str(row.get("event_category_source") or "").upper()
+        category = str(row.get("event_category") or "").upper()
+        duration = _to_hours(row.get("event_duration"))
+        if category_source == "GF":
+            gf_total += duration
+        elif category_source == "FM":
+            fm_total += duration
+        elif category_source == "S" or category == "SCHEDULED":
+            s_total += duration
+        elif category_source == "U" or category in {
+            "UNSCHEDULED",
+            "FORCED_MAJOR",
+        }:
+            u_total += duration
+        elif category == "EXTERNAL_FORCE_MAJEURE":
+            fm_total += duration
 
     weather_list = sorted(
         [{"label": k, "value": round(v, 2)} for k, v in weather_sum.items()],
@@ -1236,6 +1393,7 @@ def api_weather_breakdown(request):
         "years": sorted(all_years),
         "months": sorted(all_months),
         "weather_data": weather_list,
+        "weather_metric": weather_metric,
         "breakdown_data": breakdown_list,
         "kpis": {
             "gf": round(gf_total, 2),
@@ -2798,6 +2956,7 @@ from decimal import Decimal
 # ================= PAGE =================
 @login_required
 def solar_overall_breakdown_analysis(request):
+    request.session["selected_energy_type"] = "solar"
     return render(request, "solar_overall_breakdown_analysis.html", {
         "days": range(1, 32)
     })
@@ -2951,9 +3110,19 @@ def api_overall_breakdown_analysis(request):
         if t.lower().startswith(username + "_")
         and (
             t.lower().endswith("_solar")
-            or "_solar_" in t.lower()
+            or t.lower().endswith("_solar_breakdowndata")
         )
     ]
+    breakdown_tables = [
+        table for table in solar_tables
+        if table.lower().endswith("_solar_breakdowndata")
+    ]
+    breakdown_sources = breakdown_tables or solar_tables
+    generation_sources = [
+        table for table in solar_tables
+        if table not in breakdown_tables
+    ]
+    weather_sources = solar_tables
 
     # ---- accumulators (HOURS) ----
     gf_total = fm_total = s_total = u_total = 0.0
@@ -2961,32 +3130,50 @@ def api_overall_breakdown_analysis(request):
 
     breakdown_counter = defaultdict(int)
     weather_counter = defaultdict(int)
+    weather_seen = set()
     years_set = set()
 
-    # ---- process each table ----
+    # ---- process each user's solar table ----
     for table in solar_tables:
-
-        try:
-            with connection.cursor() as cursor:
-                cursor.execute(f"SHOW COLUMNS FROM `{table}`;")
-                cols = [c[0] for c in cursor.fetchall()]
-        except:
-            continue
-
+        is_breakdown_source = table in breakdown_sources
+        is_generation_source = table in generation_sources or not breakdown_tables
+        is_weather_source = table in weather_sources
+        with connection.cursor() as cursor:
+            cursor.execute(f"SHOW COLUMNS FROM `{table}`;")
+            cols = [c[0] for c in cursor.fetchall()]
         col_map = {c.lower(): c for c in cols}
 
-        date_col = _pick(col_map, "date", "reading_date", "generation_date")
-        genh_col = _pick(col_map, "generation hours", "generation_hours", "gen_hours")
+        date_col = _pick(
+            col_map, "date", "reading_date", "generation_date", "gen_date",
+            "event_date",
+        )
+        genh_col = _pick(
+            col_map, "generation hours", "generation_hours", "gen_hours",
+            "generation_hours_decimal",
+        )
 
         gf_col = _pick(col_map, "gf")
         fm_col = _pick(col_map, "fm")
         s_col  = _pick(col_map, "s")
         u_col  = _pick(col_map, "u")
 
-        weather_col = _pick(col_map, "weather condition", "weather_condition")
-        bd_col = _pick(col_map, "breakdown details", "breakdown_details")
+        weather_col = _pick(
+            col_map, "weather condition", "weather_condition", "weather",
+        )
+        site_col = _pick(
+            col_map, "parent_site", "location", "site", "site_name", "loc_no",
+        )
+        bd_col = _pick(
+            col_map, "breakdown details", "breakdown_details",
+            "breakdown_remarks", "unnamed_19",
+        )
+        event_category_col = _pick(col_map, "event_category")
+        duration_col = _pick(
+            col_map, "capacity_weighted_hrs", "duration_hrs",
+            "actual_equipment_hrs",
+        )
 
-        if not date_col or not genh_col:
+        if not date_col:
             continue
 
         where = []
@@ -3008,15 +3195,29 @@ def api_overall_breakdown_analysis(request):
 
         select_cols = [
             f"`{date_col}` AS dt",
-            f"`{genh_col}` AS genh"
         ]
 
-        if gf_col: select_cols.append(f"`{gf_col}` AS gf")
-        if fm_col: select_cols.append(f"`{fm_col}` AS fm")
-        if s_col:  select_cols.append(f"`{s_col}` AS s")
-        if u_col:  select_cols.append(f"`{u_col}` AS u")
-        if weather_col: select_cols.append(f"`{weather_col}` AS weather")
-        if bd_col: select_cols.append(f"`{bd_col}` AS bd")
+        if genh_col and is_generation_source:
+            select_cols.append(f"`{genh_col}` AS genh")
+        if is_breakdown_source:
+            if gf_col:
+                select_cols.append(f"`{gf_col}` AS gf")
+            if fm_col:
+                select_cols.append(f"`{fm_col}` AS fm")
+            if s_col:
+                select_cols.append(f"`{s_col}` AS s")
+            if u_col:
+                select_cols.append(f"`{u_col}` AS u")
+            if bd_col:
+                select_cols.append(f"`{bd_col}` AS bd")
+            if event_category_col:
+                select_cols.append(f"`{event_category_col}` AS event_category")
+            if duration_col:
+                select_cols.append(f"`{duration_col}` AS event_duration")
+        if weather_col and is_weather_source:
+            select_cols.append(f"`{weather_col}` AS weather")
+            if site_col:
+                select_cols.append(f"`{site_col}` AS weather_site")
 
         query = f"""
             SELECT {", ".join(select_cols)}
@@ -3024,13 +3225,10 @@ def api_overall_breakdown_analysis(request):
             {where_sql}
         """
 
-        try:
-            with connection.cursor() as cursor:
-                cursor.execute(query, params)
-                rows = cursor.fetchall()
-                desc = [d[0].lower() for d in cursor.description]
-        except:
-            continue
+        with connection.cursor() as cursor:
+            cursor.execute(query, params)
+            rows = cursor.fetchall()
+            desc = [d[0].lower() for d in cursor.description]
 
         for r in rows:
             row = dict(zip(desc, r))
@@ -3045,24 +3243,44 @@ def api_overall_breakdown_analysis(request):
 
             years_set.add(dt.year)
 
-            # ===== HOURS =====
-            gf_total += _to_hours(row.get("gf"))
-            fm_total += _to_hours(row.get("fm"))
-            s_total  += _to_hours(row.get("s"))
-            u_total  += _to_hours(row.get("u"))
-            generation_hours_total += _to_hours(row.get("genh"))
+            if is_generation_source:
+                generation_hours_total += _to_hours(row.get("genh"))
 
-            # ✅ Normalize Breakdown
-            if row.get("bd"):
-                b = str(row["bd"]).strip().lower()
-                b = " ".join(b.split())
-                breakdown_counter[b] += 1
-
-            # ✅ Normalize Weather
-            if row.get("weather"):
+            if is_weather_source and row.get("weather"):
                 w = str(row["weather"]).strip().lower()
                 w = " ".join(w.split())
-                weather_counter[w] += 1
+                site_key = (
+                    _weather_site_key(row.get("weather_site"))
+                    or table.lower().replace("_breakdowndata", "")
+                )
+                weather_record_key = (site_key, dt, w)
+                if weather_record_key not in weather_seen:
+                    weather_seen.add(weather_record_key)
+                    weather_counter[w] += 1
+
+            if is_breakdown_source:
+                # Raw DGR tables store the four category durations in separate cells.
+                has_category_columns = any((gf_col, fm_col, s_col, u_col))
+                if has_category_columns:
+                    gf_total += _to_hours(row.get("gf"))
+                    fm_total += _to_hours(row.get("fm"))
+                    s_total += _to_hours(row.get("s"))
+                    u_total += _to_hours(row.get("u"))
+                elif row.get("event_category"):
+                    # Ingested Solar DGR tables store one normalized event per row.
+                    category = str(row["event_category"]).strip().upper()
+                    duration = _to_hours(row.get("event_duration"))
+                    if category in {"EXTERNAL_FORCE_MAJEURE", "FORCED_MAJOR"}:
+                        fm_total += duration
+                    elif category == "SCHEDULED":
+                        s_total += duration
+                    elif category == "UNSCHEDULED":
+                        u_total += duration
+
+                if row.get("bd"):
+                    b = str(row["bd"]).strip().lower()
+                    b = " ".join(b.split())
+                    breakdown_counter[b] += 1
 
     # ================= KPI =================
     breakdown_hours = gf_total + fm_total + s_total + u_total

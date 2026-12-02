@@ -1389,6 +1389,7 @@ def dashboard(request):
         return render(request, "tracking_dashboard.html", context)
 
     # Normal user dashboard
+    request.session["selected_energy_type"] = "wind"
     return render(request, "wind_dashboard.html")
 
 

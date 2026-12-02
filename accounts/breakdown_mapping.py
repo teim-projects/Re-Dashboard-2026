@@ -8,7 +8,10 @@ from types import SimpleNamespace
 
 import pandas as pd
 
-from accounts.breakdown_event_category import normalize_event_category
+from accounts.breakdown_event_category import (
+    event_category_source_code,
+    normalize_event_category,
+)
 
 
 SOLAR_EVENT_CATEGORY_FIELDS = {
@@ -32,6 +35,7 @@ SOLAR_BREAKDOWN_HEADER_ALIASES = {
         "breakdown_remark",
         "breakdown_details",
         "breakdown_description",
+        "unnamed_19",
         "fault_description",
         "remarks_breakdown",
         "remarks",
@@ -422,8 +426,19 @@ def _solar_fault_duration_weights(remarks):
         weights.append(
             None if has_total_duration else _solar_explicit_actual_hours(clause)
         )
-    if weights and all(weight is not None and weight > 0 for weight in weights):
-        return [weight / sum(weights) for weight in weights]
+    known_weights = [
+        weight for weight in weights
+        if weight is not None and weight > 0
+    ]
+    if known_weights:
+        fallback_weight = sum(known_weights) / len(known_weights)
+        resolved_weights = [
+            weight if weight is not None else fallback_weight
+            for weight in weights
+        ]
+        total_weight = sum(resolved_weights)
+        if total_weight > 0:
+            return [weight / total_weight for weight in resolved_weights]
     return [1 / len(remarks)] * len(remarks)
 
 
@@ -604,6 +619,15 @@ def canonicalize_breakdown_dataframe(
         ).replace("", None)
 
     if "event_category" in result:
+        raw_categories = result["event_category"]
+        if "event_category_source" not in result:
+            result["event_category_source"] = None
+        source_codes = raw_categories.map(event_category_source_code)
+        existing_sources = result["event_category_source"]
+        result["event_category_source"] = existing_sources.where(
+            existing_sources.notna() & existing_sources.astype(str).str.strip().ne(""),
+            source_codes,
+        )
         result["event_category"] = result["event_category"].map(
             normalize_event_category
         )

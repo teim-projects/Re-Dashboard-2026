@@ -376,7 +376,7 @@ aria-expanded="{% if request.resolver_match.url_name == 'solar_trend_analysis' o
 data-bs-toggle="collapse"
 href="#breakdownMenu"
 role="button"
-aria-expanded="{% if request.resolver_match.url_name == 'wind_breakdown_hours' or request.resolver_match.url_name == 'wind_breakdown_log' or request.resolver_match.url_name == 'dashboard_breakdown' %}true{% else %}false{% endif %}">
+aria-expanded="{% if request.resolver_match.url_name == 'solar_overall_breakdown_analysis' or request.resolver_match.url_name == 'solar_weather_breakdown_dashboard' or request.resolver_match.url_name == 'solar_breakdown_analysis' or request.resolver_match.url_name == 'solar_recurrence_risk' or request.resolver_match.url_name == 'solar_predictive_analysis' or request.resolver_match.url_name == 'solar_prescriptive_analysis' %}true{% else %}false{% endif %}">
 
    <span class="modern-menu-left">
       <i class="fa-solid fa-screwdriver-wrench"></i>
@@ -386,7 +386,7 @@ aria-expanded="{% if request.resolver_match.url_name == 'wind_breakdown_hours' o
 <i class="fa-solid fa-angle-right modern-menu-arrow"></i> </a>
 
 <div id="breakdownMenu"
-     class="collapse {% if request.resolver_match.url_name == 'solar_overall_breakdown_analysis' or request.resolver_match.url_name == 'wind_breakdown_log' or request.resolver_match.url_name == 'dashboard_breakdown' %}show{% endif %}">
+     class="collapse {% if request.resolver_match.url_name == 'solar_overall_breakdown_analysis' or request.resolver_match.url_name == 'solar_weather_breakdown_dashboard' or request.resolver_match.url_name == 'solar_breakdown_analysis' or request.resolver_match.url_name == 'solar_recurrence_risk' or request.resolver_match.url_name == 'solar_predictive_analysis' or request.resolver_match.url_name == 'solar_prescriptive_analysis' %}show{% endif %}">
 
    <div class="modern-submenu">
 
@@ -401,6 +401,30 @@ aria-expanded="{% if request.resolver_match.url_name == 'wind_breakdown_hours' o
       href="{% url 'solar_weather_breakdown_dashboard' %}">
       <i class="fa-solid fa-clipboard-list"></i>
       Weather Breakdown
+   </a>
+
+   <a class="{% if request.resolver_match.url_name == 'solar_breakdown_analysis' %}active{% endif %}"
+      href="{% url 'solar_breakdown_analysis' %}">
+      <i class="fa-solid fa-chart-pie"></i>
+      Breakdown Analysis
+   </a>
+
+   <a class="{% if request.resolver_match.url_name == 'solar_recurrence_risk' %}active{% endif %}"
+      href="{% url 'solar_recurrence_risk' %}">
+      <i class="fa-solid fa-triangle-exclamation"></i>
+      Recurrence Risk
+   </a>
+
+   <a class="{% if request.resolver_match.url_name == 'solar_predictive_analysis' %}active{% endif %}"
+      href="{% url 'solar_predictive_analysis' %}">
+      <i class="fa-solid fa-chart-line"></i>
+      Predictive Analysis
+   </a>
+
+   <a class="{% if request.resolver_match.url_name == 'solar_prescriptive_analysis' %}active{% endif %}"
+      href="{% url 'solar_prescriptive_analysis' %}">
+      <i class="fa-solid fa-wand-magic-sparkles"></i>
+      Prescriptive Analysis
    </a>
 
  
@@ -501,19 +525,21 @@ aria-expanded="{% if request.resolver_match.url_name == 'user_pm_report_dashboar
     const toggleBtn = document.getElementById("toggleSidebar");
     const panel = document.getElementById("dashboardPanel");
 
-    toggleBtn.addEventListener("click", () => {
-      panel.classList.toggle("active");
-      document.body.classList.toggle("sidebar-open");
-    });
+    if (toggleBtn && panel) {
+      toggleBtn.addEventListener("click", () => {
+        panel.classList.toggle("active");
+        document.body.classList.toggle("sidebar-open");
+      });
 
-    document.body.addEventListener("click", (e) => {
-      if (document.body.classList.contains("sidebar-open") &&
-        !panel.contains(e.target) &&
-        !toggleBtn.contains(e.target)) {
-        panel.classList.remove("active");
-        document.body.classList.remove("sidebar-open");
-      }
-    });
+      document.body.addEventListener("click", (e) => {
+        if (document.body.classList.contains("sidebar-open") &&
+          !panel.contains(e.target) &&
+          !toggleBtn.contains(e.target)) {
+          panel.classList.remove("active");
+          document.body.classList.remove("sidebar-open");
+        }
+      });
+    }
   </script>
 
 

@@ -213,7 +213,7 @@
     <div class="grid-cards mb-5">
 
         <div class="card">
-            <div class="chart-title">Generation Hours by Weather Condition</div>
+            <div id="weather-chart-title" class="chart-title">Generation Hours by Weather Condition</div>
             <div id="weather-chart" class="chart-container"></div>
         </div>
 
@@ -239,6 +239,7 @@ const yearEl  = document.getElementById("year");
 const monthEl = document.getElementById("month");
 const dayEl   = document.getElementById("day");
 const resetBtn = document.getElementById("btn-reset");
+let weatherUnit = "hrs";
 
 /* ---------------------------
    LOAD PAGE DATA
@@ -251,25 +252,48 @@ async function loadPage() {
         if (v) params.append(id, v);
     });
 
-    const res = await fetch(API + "?" + params.toString());
-    const data = await res.json();
+    try {
+        const res = await fetch(API + "?" + params.toString());
+        if (!res.ok) {
+            throw new Error(`Weather breakdown request failed (${res.status}).`);
+        }
+        if (!res.headers.get("content-type")?.includes("application/json")) {
+            throw new Error("Weather breakdown returned a non-JSON response.");
+        }
+        const data = await res.json();
 
-    setFilterOptions(data);
+        setFilterOptions(data);
+        setWeatherMetric(data.weather_metric);
 
-    drawWeatherChart(data.weather_data);
-    drawBreakdownChart(data.breakdown_data);
+        drawWeatherChart(data.weather_data);
+        drawBreakdownChart(data.breakdown_data);
 
-    // ✅ Update KPIs
-    if (data.kpis) {
-        document.getElementById("kpi-gf").innerText = data.kpis.gf || 0;
-        document.getElementById("kpi-fm").innerText = data.kpis.fm || 0;
-        document.getElementById("kpi-s").innerText  = data.kpis.s  || 0;
-        document.getElementById("kpi-u").innerText  = data.kpis.u  || 0;
+        if (data.kpis) {
+            document.getElementById("kpi-gf").innerText = data.kpis.gf || 0;
+            document.getElementById("kpi-fm").innerText = data.kpis.fm || 0;
+            document.getElementById("kpi-s").innerText  = data.kpis.s  || 0;
+            document.getElementById("kpi-u").innerText  = data.kpis.u  || 0;
 
-        ["kpi-gf","kpi-fm","kpi-s","kpi-u"].forEach(animateKPI);
+            ["kpi-gf","kpi-fm","kpi-s","kpi-u"].forEach(animateKPI);
+        }
+
+        checkResetVisibility();
+    } catch (error) {
+        console.error("Could not load Solar weather breakdown.", error);
+        d3.select("#weather-chart").text("Unable to load weather breakdown data.");
+        d3.select("#breakdown-chart").text("Unable to load breakdown data.");
     }
+}
 
-    checkResetVisibility();
+function setWeatherMetric(metric) {
+    const metricDisplay = {
+        generation_hours: {title: "Generation Hours by Weather Condition", unit: "hrs"},
+        breakdown_hours: {title: "Breakdown Hours by Weather Condition", unit: "hrs"},
+        events: {title: "Breakdown Events by Weather Condition", unit: "events"}
+    }[metric] || {title: "Weather Condition Summary", unit: "hrs"};
+
+    document.getElementById("weather-chart-title").innerText = metricDisplay.title;
+    weatherUnit = metricDisplay.unit;
 }
 
 function animateKPI(id) {
@@ -368,7 +392,7 @@ function drawWeatherChart(data){
         .style("opacity",1)
         .style("left",(ev.clientX + 15) + "px")
         .style("top",(ev.clientY + 15) + "px")
-        .html(`<div>${d.label}</div><div>${val} hrs</div>`);
+        .html(`<div>${d.label}</div><div>${val} ${weatherUnit}</div>`);
 })
 .on("mouseleave",()=>tooltip.style("opacity",0));
 

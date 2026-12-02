@@ -2,25 +2,16 @@
 {% block title %}Predictive Analysis{% endblock %}
 
 {% block content %}
+{% include "analysis_filter_styles.html" %}
 <div class="container-fluid py-4" style="margin-top: 60px;">
-    <div class="d-flex flex-wrap justify-content-between align-items-center gap-3 mb-4">
-        <div>
-            <h1 class="h3 fw-bold mb-1">Predictive Analysis</h1>
-            <p class="text-muted mb-0">
-                XGBoost estimates repeat-failure risk for each {% if energy_type == "solar" %}solar asset{% else %}turbine{% endif %} and RDS component.
-            </p>
-        </div>
-        <form method="get" action="{% url 'predictive_analysis' %}" class="d-flex align-items-end gap-2">
-            <div>
-                <label for="predictionEnergyType" class="form-label mb-1">Energy type</label>
-                <select id="predictionEnergyType" name="energy_type" class="form-select">
-                    <option value="wind" {% if energy_type == "wind" %}selected{% endif %}>Wind</option>
-                    <option value="solar" {% if energy_type == "solar" %}selected{% endif %}>Solar</option>
-                </select>
-            </div>
-            <div>
-                <label for="predictionTarget" class="form-label mb-1">Regression target</label>
-                <select id="predictionTarget" name="target" class="form-select">
+    <div class="mb-4">
+        <h1 class="h3 fw-bold mb-1">Predictive Analysis</h1>
+        <form method="get" action="{% url 'predictive_analysis' %}" class="analysis-filter-shell analysis-filter-toolbar mt-3">
+            <input type="hidden" name="energy_type" value="{{ energy_type }}">
+            <div class="analysis-filter-pill">
+                <i class="fa-solid fa-chart-line text-primary" aria-hidden="true"></i>
+                <label for="predictionTarget">Regression target</label>
+                <select id="predictionTarget" name="target" class="analysis-filter-control">
                     <option value="next_tbf_days" {% if regression_target == "next_tbf_days" %}selected{% endif %}>
                         Expected days to next failure
                     </option>
@@ -29,7 +20,15 @@
                     </option>
                 </select>
             </div>
-            <button type="submit" class="btn btn-primary">Update</button>
+            {% include "analysis_scope_filters.html" %}
+            <div class="analysis-filter-actions">
+                <button type="submit" class="analysis-filter-action analysis-filter-apply">
+                    <i class="fa-solid fa-filter" aria-hidden="true"></i> Update
+                </button>
+                <a href="{% url 'predictive_analysis' %}" class="analysis-filter-action analysis-filter-reset">
+                    <i class="fa-solid fa-rotate" aria-hidden="true"></i> Reset
+                </a>
+            </div>
         </form>
     </div>
 
@@ -37,25 +36,7 @@
     <div class="alert alert-warning" role="alert">{{ error_msg }}</div>
     {% endif %}
 
-    {% if dynamic_tables %}
-    <p class="small text-muted">
-        Historical data sources:
-        {% for source_table in dynamic_tables %}
-        <code>{{ source_table }}</code>{% if not forloop.last %}, {% endif %}
-        {% endfor %}
-    </p>
-    {% elif dynamic_table %}
-    <p class="small text-muted">Historical data source: <code>{{ dynamic_table }}</code></p>
-    {% endif %}
-
-    {% if energy_type == "solar" and solar_summary %}
-    <div class="alert alert-info py-2">
-        Solar history: {{ solar_summary.kpis.episodes }} continuous episodes;
-        generation loss {{ solar_summary.kpis.estimated_gen_loss_kwh|default_if_none:"unavailable"|floatformat:1 }} kWh;
-        revenue exposure ₹{{ solar_summary.kpis.revenue_loss_inr|default_if_none:"unavailable"|floatformat:0 }};
-        DSM penalty ₹{{ solar_summary.kpis.dsm_grid_penalty_inr|default_if_none:"unavailable"|floatformat:0 }}.
-    </div>
-    {% endif %}
+    {% include "solar_analysis_summary.html" %}
 
     {% if classifier_status %}
     <div class="row g-3 mb-4">
@@ -76,6 +57,8 @@
     </div>
     {% endif %}
 
+    {% include "management_visualizations.html" %}
+
     {% if classifier_status or regression_status %}
     {% if classifier_status != "Trained" or regression_status != "Trained" %}
     <div class="alert alert-info" role="status">
@@ -86,8 +69,12 @@
     {% endif %}
 
     <section class="card shadow-sm">
-        <div class="card-header bg-white">
+        <div class="card-header bg-white d-flex justify-content-between align-items-center gap-2">
             <h2 class="h5 mb-0">Latest component-state predictions</h2>
+            <a class="btn btn-outline-primary btn-sm"
+               href="{% if energy_type == 'solar' %}{% url 'solar_predictive_analysis' %}{% else %}{% url 'predictive_analysis' %}{% endif %}?{{ request.GET.urlencode }}{% if request.GET %}&{% endif %}download=csv">
+                <i class="fa-solid fa-download me-1" aria-hidden="true"></i> Download CSV
+            </a>
         </div>
         <div class="table-responsive">
             <table class="table table-hover align-middle mb-0">
@@ -95,7 +82,7 @@
                     <tr>
                         <th>{% if energy_type == "solar" %}Solar asset{% else %}Asset / WTG{% endif %}</th>
                         <th>Provider</th>
-                        <th>RDS component</th>
+                        <th>Component / system</th>
                         <th>Latest failure</th>
                         <th>Failures in 90 days</th>
                         <th>30-day failure probability</th>
@@ -107,7 +94,7 @@
                     <tr>
                         <td class="fw-semibold">{{ prediction.asset }}</td>
                         <td>{{ prediction.provider }}</td>
-                        <td>{{ prediction.rds_code }}</td>
+                        <td>{{ prediction.component }}</td>
                         <td>{{ prediction.date }}</td>
                         <td>{{ prediction.failures_last_90d }}</td>
                         <td>
@@ -136,7 +123,7 @@
     </section>
 
     <p class="small text-muted mt-3">
-        Training uses consecutive failures for the same asset and RDS code. Events without a full 30-day observation window are excluded from classifier labels. Seasonal features include a June-September monsoon indicator. Models are retrained from the uploaded history when this page loads; predictions require sufficient examples of both outcomes. Scores are model estimates, not calibrated reliability guarantees; validate them on held-out history before using them for operational decisions.
+        Training uses consecutive failures for the same asset and component. Events without a full 30-day observation window are excluded from classifier labels. Seasonal features include a June-September monsoon indicator. Models are retrained from the uploaded history when this page loads; predictions require sufficient examples of both outcomes. Scores are model estimates, not calibrated reliability guarantees; validate them on held-out history before using them for operational decisions.
     </p>
 </div>
 {% endblock %}

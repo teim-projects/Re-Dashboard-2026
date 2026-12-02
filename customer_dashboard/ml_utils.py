@@ -90,6 +90,109 @@ def _linear_quantile(sorted_values, quantile):
     )
 
 
+def build_consecutive_breakdown_episodes(events):
+    """Combine consecutive daily rows for the same wind asset and reason."""
+    if events is None or events.empty:
+        return events.copy() if events is not None else pd.DataFrame()
+    if "breakdown_remarks" not in events:
+        raise KeyError("Missing columns: {'breakdown_remarks'}")
+
+    identity_fields = (
+        "source_table",
+        "provider",
+        "site",
+        "state",
+        "loc_no",
+    )
+
+    def normalized_value(value):
+        if value is None or pd.isna(value):
+            return ""
+        return " ".join(str(value).casefold().split())
+
+    grouped = {}
+    standalone = []
+    for row_index, row in enumerate(events.to_dict("records")):
+        event_date = pd.to_datetime(row.get("gen_date"), errors="coerce")
+        reason = normalized_value(row.get("breakdown_remarks"))
+        if pd.isna(event_date) or not reason:
+            standalone.append((row_index, row, event_date))
+            continue
+        key = tuple(normalized_value(row.get(field)) for field in identity_fields)
+        key += (reason,)
+        grouped.setdefault(key, []).append((row_index, row, event_date))
+
+    episodes = []
+
+    def make_episode(rows):
+        first_date = min(entry[2].normalize() for entry in rows)
+        last_date = max(entry[2].normalize() for entry in rows)
+        episode = dict(rows[0][1])
+        duration_values = pd.Series(
+            pd.to_numeric(
+                [entry[1].get("duration_hours") for entry in rows],
+                errors="coerce",
+            ),
+            dtype=float,
+        )
+        episode["gen_date"] = first_date
+        episode["start_date"] = first_date
+        episode["end_date"] = last_date
+        episode["episode_end_date"] = last_date
+        episode["outage_days"] = len({
+            entry[2].date() for entry in rows
+        })
+        episode["duration_hours"] = float(
+            duration_values.fillna(0).clip(lower=0).sum()
+        )
+        if "duration_hrs" in episode:
+            episode["duration_hrs"] = episode["duration_hours"]
+        if "start_time" in episode:
+            episode["start_time"] = rows[0][1].get("start_time")
+        if "end_time" in episode:
+            episode["end_time"] = rows[-1][1].get("end_time")
+        return episode
+
+    for group_rows in grouped.values():
+        group_rows.sort(key=lambda entry: (entry[2], entry[0]))
+        current = []
+        prior_date = None
+        for entry in group_rows:
+            event_date = entry[2].normalize()
+            if (
+                prior_date is not None
+                and (event_date - prior_date).days > 1
+            ):
+                episodes.append(make_episode(current))
+                current = []
+            current.append(entry)
+            prior_date = event_date
+        if current:
+            episodes.append(make_episode(current))
+
+    for _, row, event_date in standalone:
+        if pd.isna(event_date):
+            episode = dict(row)
+            episode["episode_end_date"] = pd.NaT
+            episode["outage_days"] = 0
+            episodes.append(episode)
+        else:
+            episodes.append(make_episode([(0, row, event_date)]))
+
+    episodes.sort(
+        key=lambda episode: (
+            pd.isna(episode.get("gen_date")),
+            (
+                episode.get("gen_date")
+                if not pd.isna(episode.get("gen_date"))
+                else pd.Timestamp.max
+            ),
+            normalized_value(episode.get("loc_no")),
+        )
+    )
+    return pd.DataFrame(episodes).reset_index(drop=True)
+
+
 class BreakdownMLAnalyzer:
     def __init__(self, similarity_threshold=0.60, days_window=8):
         """
@@ -210,17 +313,18 @@ class BreakdownMLAnalyzer:
 
         for _, machine_events in grouped:
             mdf = machine_events.reset_index(drop=True)
-            machine = mdf.loc[0, "loc_no"]
-            event_dates = mdf["gen_date"].tolist()
+            records = mdf.to_dict("records")
+            machine = records[0]["loc_no"]
+            event_dates = [row["gen_date"] for row in records]
             tokenized_remarks = [
-                tokenize(remark)
-                for remark in mdf["breakdown_remarks"].tolist()
+                tokenize(row["breakdown_remarks"])
+                for row in records
             ]
 
-            for i in range(len(mdf)):
-                cur_date = mdf.loc[i, "gen_date"]
-                cur_remark = mdf.loc[i, "breakdown_remarks"]
-                current_rds_code = mdf.loc[i, "rds_code"] if "rds_code" in mdf else None
+            for i, row in enumerate(records):
+                cur_date = row["gen_date"]
+                cur_remark = row["breakdown_remarks"]
+                current_rds_code = row.get("rds_code")
                 if pd.isna(current_rds_code):
                     current_rds_code = None
 
@@ -252,9 +356,9 @@ class BreakdownMLAnalyzer:
                         day_gap = abs((cur_date - prev_date).days)
                         severity = self.classify_severity(sim, day_gap)
                         rds_code = current_rds_code
-                        system_name = mdf.loc[i, "system_name"] if "system_name" in mdf else None
-                        subsystem_name = mdf.loc[i, "subsystem_name"] if "subsystem_name" in mdf else None
-                        standard_component = mdf.loc[i, "standard_component"] if "standard_component" in mdf else None
+                        system_name = row.get("system_name")
+                        subsystem_name = row.get("subsystem_name")
+                        standard_component = row.get("standard_component")
                         system_name = None if pd.isna(system_name) else system_name
                         subsystem_name = None if pd.isna(subsystem_name) else subsystem_name
                         standard_component = (
@@ -263,7 +367,7 @@ class BreakdownMLAnalyzer:
 
                         alerts.append({
                             "machine": str(machine),
-                            "provider_label": self._provider_label(mdf.loc[i]),
+                            "provider_label": self._provider_label(row),
                             "severity": severity,
                             "similarity": round(float(sim), 2),
                             "date": str(cur_date.date()),
@@ -331,9 +435,13 @@ def detect_extended_breakdowns(
             return ("component", component.casefold()), component, ""
         return None, "", ""
 
+    def outage_days_for(row):
+        days = pd.to_numeric(row.get("outage_days"), errors="coerce")
+        return max(1, int(days)) if pd.notna(days) else 1
+
     if minimum_duration_hours is not None:
         alerts = []
-        for _, row in events.iterrows():
+        for row in events.to_dict("records"):
             event_date = pd.to_datetime(row["gen_date"], errors="coerce")
             duration = pd.to_numeric(row["duration_hours"], errors="coerce")
             if (
@@ -344,6 +452,12 @@ def detect_extended_breakdowns(
                 continue
 
             _, component, rds_code = component_for(row)
+            event_end_date = pd.to_datetime(
+                row.get("episode_end_date"),
+                errors="coerce",
+            )
+            if pd.isna(event_end_date):
+                event_end_date = event_date
             provider = row.get("provider")
             if provider is None or pd.isna(provider) or not str(provider).strip():
                 provider = row.get("source_table")
@@ -357,6 +471,8 @@ def detect_extended_breakdowns(
                     else None
                 ),
                 "date": str(event_date.date()),
+                "end_date": str(event_end_date.date()),
+                "outage_days": outage_days_for(row),
                 "severity": "Extended",
                 "is_extended": True,
                 "component": component,
@@ -371,7 +487,8 @@ def detect_extended_breakdowns(
                     2,
                 ),
                 "message": (
-                    f"{component} breakdown has lasted {duration_hours:.2f} hours, "
+                    f"{component} breakdown from {event_date.date()} to "
+                    f"{event_end_date.date()} accumulated {duration_hours:.2f} hours, "
                     f"meeting the {threshold_label or 'duration'} threshold of "
                     f"{minimum_duration_hours:g} hours."
                 ),
@@ -379,7 +496,7 @@ def detect_extended_breakdowns(
         return alerts
 
     history_rows = []
-    for _, row in history.iterrows():
+    for row_index, row in zip(history.index, history.to_dict("records")):
         component_key, component, rds_code = component_for(row)
         event_date = pd.to_datetime(row["gen_date"], errors="coerce")
         duration = pd.to_numeric(row["duration_hours"], errors="coerce")
@@ -392,6 +509,7 @@ def detect_extended_breakdowns(
             continue
         history_rows.append({
             "row": row,
+            "row_index": row_index,
             "component_key": component_key,
             "component": component,
             "rds_code": rds_code,
@@ -417,7 +535,7 @@ def detect_extended_breakdowns(
         same_day_rows = history_rows[index:end_index]
         for item in same_day_rows:
             row = item["row"]
-            if row.name not in selected_indices:
+            if item["row_index"] not in selected_indices:
                 continue
             component_key = item["component_key"]
             previous_durations = prior_durations.get(component_key, [])
@@ -433,6 +551,12 @@ def detect_extended_breakdowns(
             if provider is None or pd.isna(provider) or not str(provider).strip():
                 provider = row.get("source_table")
             duration_hours = item["duration"]
+            event_end_date = pd.to_datetime(
+                row.get("episode_end_date"),
+                errors="coerce",
+            )
+            if pd.isna(event_end_date):
+                event_end_date = item["event_date"]
             alerts.append({
                 "machine": machine,
                 "provider_label": (
@@ -441,6 +565,8 @@ def detect_extended_breakdowns(
                     else None
                 ),
                 "date": str(item["event_date"].date()),
+                "end_date": str(event_end_date.date()),
+                "outage_days": outage_days_for(row),
                 "severity": "Extended",
                 "is_extended": True,
                 "component": item["component"],
@@ -452,7 +578,9 @@ def detect_extended_breakdowns(
                 "p90_hours": round(p90_hours, 2),
                 "excess_hours": round(duration_hours - p90_hours, 2),
                 "message": (
-                    f"{item['component']} breakdown lasted {duration_hours:.2f} hours, "
+                    f"{item['component']} breakdown from "
+                    f"{item['event_date'].date()} to {event_end_date.date()} "
+                    f"accumulated {duration_hours:.2f} hours, "
                     f"exceeding its historical component P90 of "
                     f"{p90_hours:.2f} hours."
                 ),
