@@ -589,7 +589,11 @@ def build_predictive_visualizations(predictions, today=None):
     }
 
 
-def analyze_predictive_failures(events, regression_target="next_tbf_days"):
+def analyze_predictive_failures(
+    events,
+    regression_target="next_tbf_days",
+    dataset_end_dates=None,
+):
     """Train XGBoost models on historical component failures and score current states."""
     if regression_target not in REGRESSION_TARGETS:
         raise ValueError("Unsupported predictive-analysis regression target.")
@@ -600,6 +604,28 @@ def analyze_predictive_failures(events, regression_target="next_tbf_days"):
     classifier_rows = training_data["classifier_rows"]
     regression_rows = training_data["regression_rows"]
     current_states = training_data["current_states"]
+    if dataset_end_dates is not None:
+        recent_states = []
+        for state in current_states:
+            site_key = re.sub(
+                r"[^a-z0-9]+",
+                "",
+                str(state.get("site") or "").casefold(),
+            )
+            reference_date = _event_datetime(
+                dataset_end_dates.get(site_key)
+                or dataset_end_dates.get("__default__")
+            )
+            event_date = _event_datetime(state.get("date"))
+            if (
+                reference_date is not None
+                and event_date is not None
+                and reference_date - pd.Timedelta(days=29)
+                <= event_date
+                <= reference_date
+            ):
+                recent_states.append(state)
+        current_states = recent_states
     predictions = [
         {
             "asset": state["asset"],
@@ -636,7 +662,10 @@ def analyze_predictive_failures(events, regression_target="next_tbf_days"):
 
     if not current_states:
         result["classifier_status"] = (
-            "No events have both a valid asset ID and a classified RDS component."
+            "No solar assets have a classified failure record in the latest "
+            "30 days of the uploaded site history."
+            if dataset_end_dates is not None
+            else "No events have both a valid asset ID and a classified RDS component."
         )
         result["regression_status"] = "No eligible component history is available."
         result["management_kpis"] = _management_kpis(

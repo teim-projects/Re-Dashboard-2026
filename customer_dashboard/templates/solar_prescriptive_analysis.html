@@ -10,6 +10,11 @@
             <p class="text-muted mb-0">
                 Recommended maintenance actions based on predicted failure and downtime risk.
             </p>
+            {% if data_synced_through %}
+            <span class="badge rounded-pill text-bg-light border text-secondary mt-2">
+                Data synced through {{ data_synced_through }}
+            </span>
+            {% endif %}
         </div>
         <form method="get" action="{% url 'solar_prescriptive_analysis' %}" class="analysis-filter-shell analysis-filter-toolbar mt-3">
             <input type="hidden" name="energy_type" value="solar">

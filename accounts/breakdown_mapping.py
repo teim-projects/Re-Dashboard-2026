@@ -1,3 +1,4 @@
+
 import math
 import numbers
 import os
@@ -78,6 +79,15 @@ SOLAR_BREAKDOWN_HEADER_ALIASES = {
 }
 SOLAR_REQUIRED_BREAKDOWN_FIELDS = {"gen_date", "breakdown_remarks"}
 SOLAR_MAIN_REQUIRED_COLUMNS = {"date", "site", "location"}
+SOLAR_WEATHER_WORDS = {
+    "and", "bad", "clear", "cloud", "cloudy", "condition", "conditions",
+    "drizzle", "driziling", "drizling", "drizzling", "fair", "fine", "good",
+    "haze", "inttermediate", "intermediate", "intermitent", "intermittent",
+    "irradiance", "irradiation", "mist", "monsoon", "nil",
+    "normal", "overcast", "partly", "poor", "radiation", "rain", "rainy",
+    "sky", "storm", "sun", "sunny", "weather", "wind", "windy",
+}
+SOLAR_NON_EVENT_REMARKS = {"-", "n a", "na", "nil", "none"}
 
 MULTI_SOURCE_BREAKDOWN_FIELDS = {
     "loc_no": "_",
@@ -93,6 +103,20 @@ def _solar_header_matches_alias(header, aliases):
         normalized_header == re.sub(r"[^a-z0-9]+", "", alias.lower())
         for alias in aliases
     )
+
+
+def is_solar_non_event_remark(remarks, weather=None):
+    def is_weather_or_empty(value):
+        if value is None or pd.isna(value):
+            return True
+        text = unicodedata.normalize("NFKC", str(value)).strip().casefold()
+        normalized = re.sub(r"[^a-z0-9]+", " ", text).strip()
+        if not normalized or normalized in SOLAR_NON_EVENT_REMARKS:
+            return True
+        words = set(re.findall(r"[a-z]+", normalized))
+        return bool(words) and words.issubset(SOLAR_WEATHER_WORDS)
+
+    return is_weather_or_empty(remarks) and is_weather_or_empty(weather)
 
 
 def fill_solar_unnamed_headers(dataframe, previous_header_row):
@@ -668,6 +692,23 @@ def canonicalize_breakdown_dataframe(
             canonical_row = result.iloc[row_index].to_dict()
             source_row = dataframe.iloc[row_index]
             remarks = canonical_row.get("breakdown_remarks")
+            source_durations = {
+                source: _solar_category_duration_hours(
+                    source_row[source],
+                    source,
+                    row_index + 1,
+                )
+                for source, _ in category_mappings
+            }
+            if (
+                sum(source_durations.values()) <= 0
+                and is_solar_non_event_remark(
+                    remarks,
+                    canonical_row.get("weather"),
+                )
+            ):
+                continue
+
             base_location = (
                 normalize_solar_location_id(canonical_row.get("loc_no"))
                 or normalize_solar_location_id(canonical_row.get("parent_site"))
@@ -688,11 +729,7 @@ def canonicalize_breakdown_dataframe(
             ]
 
             for source, canonical in category_mappings:
-                duration = _solar_category_duration_hours(
-                    source_row[source],
-                    source,
-                    row_index + 1,
-                )
+                duration = source_durations[source]
                 if duration <= 0:
                     continue
 
@@ -736,9 +773,9 @@ def canonicalize_breakdown_dataframe(
                     if site_value is None or pd.isna(site_value) or not str(site_value).strip():
                         site_value = _solar_site_name(source_row) or base_location
                     full_sub_asset_id = (
-                        f"{base_location}_{sub_asset}"
-                        if base_location and sub_asset
-                        else base_location
+                        f"{base_location}_{sub_asset or 'PLANT'}"
+                        if base_location
+                        else None
                     )
                     expanded_row["site"] = site_value
                     expanded_row["parent_site"] = base_location

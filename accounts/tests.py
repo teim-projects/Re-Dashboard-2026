@@ -12,6 +12,7 @@ from accounts.breakdown_mapping import (
     extract_solar_banner_location,
     fill_solar_unnamed_headers,
     has_required_breakdown_sources,
+    is_solar_non_event_remark,
     is_solar_breakdown_only_upload,
     is_summary_sheet,
     resolve_solar_breakdown_mappings,
@@ -26,10 +27,13 @@ from accounts.breakdown_classification import build_catalog_matcher
 from accounts.breakdown_ingestion import (
     breakdown_record_fingerprint,
     deduplicate_breakdown_dataframe,
+    deduplicate_solar_breakdown_dataframe,
     enqueue_breakdown_classification_jobs,
     ensure_breakdown_deduplication,
+    is_solar_breakdown_table,
     insert_mapped_breakdown_rows,
     normalize_breakdown_datetime_columns,
+    solar_breakdown_record_key,
 )
 from accounts.models import BreakdownClassificationJob, Provider
 from accounts.views import (
@@ -295,6 +299,48 @@ class BreakdownStructureMappingTests(SimpleTestCase):
             rows["actual_equipment_hrs"].tolist(),
             [4.0, 4.0],
         )
+
+    def test_solar_zero_hour_weather_and_nil_rows_skip_remark_parsing(self):
+        dataframe = pd.DataFrame([
+            {
+                "date": "2026-11-27",
+                "remarks": "Cloudy and Driziling",
+                "weather": "Cloudy",
+                "gf": 0,
+                "fm": 0,
+                "u": 0,
+                "s": 0,
+            },
+            {
+                "date": "2026-11-28",
+                "remarks": "Nil",
+                "weather": None,
+                "gf": 0,
+                "fm": 0,
+                "u": 0,
+                "s": 0,
+            },
+        ])
+        mappings = [
+            MappingRecord("date", "gen_date"),
+            MappingRecord("remarks", "breakdown_remarks"),
+            MappingRecord("weather", "weather"),
+            MappingRecord("gf", "event_category_gf"),
+            MappingRecord("fm", "event_category_fm"),
+            MappingRecord("u", "event_category_u"),
+            MappingRecord("s", "event_category_s"),
+        ]
+
+        with patch(
+            "accounts.breakdown_mapping._split_solar_compound_remarks",
+            side_effect=AssertionError("non-event remarks must not be parsed"),
+        ):
+            rows, _ = canonicalize_breakdown_dataframe(dataframe, mappings)
+
+        self.assertTrue(rows.empty)
+        self.assertTrue(is_solar_non_event_remark("Clear and Nil"))
+        self.assertTrue(is_solar_non_event_remark(None, "Cloudy"))
+        self.assertFalse(is_solar_non_event_remark("Inverter fault", "Cloudy"))
 
     def test_solar_compound_durations_split_equally_without_fault_times(self):
         dataframe = pd.DataFrame([{
@@ -1160,6 +1206,69 @@ class BreakdownStructureMappingTests(SimpleTestCase):
             ],
         )
 
+    def test_solar_deduplication_backfills_composite_key_index(self):
+        cursor = MagicMock()
+        cursor.__enter__.return_value = cursor
+        columns = [
+            "id", "provider_id", "site", "gen_date", "loc_no",
+            "breakdown_remarks", "start_time", "end_time", "duration_hrs",
+            "event_category", "event_category_source", "record_fingerprint",
+            "state", "rds_code", "system_name", "standard_component",
+            "classification_status", "classification_confidence",
+            "classification_processed_at", "parent_site", "sub_asset_id",
+            "capacity_weighted_hrs", "actual_equipment_hrs",
+        ]
+        existing_index = (
+            "provider_solar_breakdowndata",
+            0,
+            "uq_record_fingerprint",
+            1,
+            "record_fingerprint",
+        )
+        duplicate_records = [
+            (
+                1, "Z-17", pd.Timestamp("2026-10-01"), "Z-17_INV-01",
+                "Z-17_INV-01", "GF", "EXTERNAL_FORCE_MAJEURE", "Z-17", "old-1",
+            ),
+            (
+                2, "Z-17", pd.Timestamp("2026-10-01"), "Z-17_INV-01",
+                "Z-17_INV-01", "GF", "EXTERNAL_FORCE_MAJEURE", "Z-17", "old-2",
+            ),
+        ]
+        cursor.fetchall.side_effect = [
+            [(column,) for column in columns],
+            [("gen_date", "datetime", "utf8mb4_general_ci")],
+            [existing_index],
+            duplicate_records,
+        ]
+
+        with patch("accounts.breakdown_ingestion.connection") as database:
+            database.cursor.return_value = cursor
+            ensure_breakdown_deduplication(
+                "provider_solar_breakdowndata"
+            )
+
+        executed_sql = [call.args[0] for call in cursor.execute.call_args_list]
+        self.assertIn(
+            "DELETE FROM `provider_solar_breakdowndata` WHERE `id` IN (%s)",
+            executed_sql,
+        )
+        self.assertIn(
+            "CREATE UNIQUE INDEX `uq_solar_breakdown_key` "
+            "ON `provider_solar_breakdowndata` (`solar_record_key`)",
+            executed_sql,
+        )
+        self.assertLess(
+            executed_sql.index(
+                "DELETE FROM `provider_solar_breakdowndata` WHERE `id` IN (%s)"
+            ),
+            executed_sql.index(
+                "CREATE UNIQUE INDEX `uq_solar_breakdown_key` "
+                "ON `provider_solar_breakdowndata` (`solar_record_key`)"
+            ),
+        )
+        cursor.executemany.assert_called_once()
+
     def test_provider_headers_are_normalized_and_suggested(self):
         headers = [
             _clean_structure_header(name)
@@ -1315,6 +1424,51 @@ class BreakdownStructureMappingTests(SimpleTestCase):
         unique_rows, duplicate_count = deduplicate_breakdown_dataframe(dataframe)
         self.assertEqual(len(unique_rows), 1)
         self.assertEqual(duplicate_count, 1)
+
+    def test_solar_deduplication_uses_site_date_asset_and_fault_category(self):
+        dataframe = pd.DataFrame([
+            {
+                "parent_site": "Z 17",
+                "site": "Z-17",
+                "gen_date": "2026-10-01",
+                "sub_asset_id": "Z-17_INV-01",
+                "loc_no": "Z-17_INV-01",
+                "event_category_source": "GF",
+                "breakdown_remarks": "inverter trip",
+                "duration_hrs": 1,
+            },
+            {
+                "parent_site": "Z-17",
+                "site": "Z-17",
+                "gen_date": pd.Timestamp("2026-10-01 00:00:00"),
+                "sub_asset_id": "Z-17_INV-01",
+                "loc_no": "Z-17_INV-01",
+                "event_category_source": "GF",
+                "breakdown_remarks": "reworded inverter trip",
+                "duration_hrs": 2,
+            },
+            {
+                "parent_site": "Z-17",
+                "site": "Z-17",
+                "gen_date": "2026-10-01",
+                "sub_asset_id": "Z-17_INV-01",
+                "loc_no": "Z-17_INV-01",
+                "event_category_source": "FM",
+                "breakdown_remarks": "same asset, different fault category",
+                "duration_hrs": 1,
+            },
+        ])
+
+        unique_rows, duplicate_count = deduplicate_solar_breakdown_dataframe(
+            dataframe
+        )
+
+        self.assertEqual(len(unique_rows), 2)
+        self.assertEqual(duplicate_count, 1)
+        self.assertEqual(
+            solar_breakdown_record_key(dataframe.iloc[0].to_dict()),
+            ("z-17", "2026-10-01", "z-17_inv-01", "gf"),
+        )
 
     def test_missing_category_source_keeps_legacy_fingerprint(self):
         record = {

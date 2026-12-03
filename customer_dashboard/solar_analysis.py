@@ -1,6 +1,7 @@
 import re
 from math import exp, isfinite
 import unicodedata
+from difflib import SequenceMatcher
 
 import pandas as pd
 
@@ -24,13 +25,178 @@ def _normalized_key(value):
     return re.sub(r"[^a-z0-9]+", "", _text(value).casefold())
 
 
+def _row_remark(row):
+    for field in ("raw_remark", "breakdown_remarks", "remarks"):
+        remark = _text(row.get(field))
+        if remark:
+            return remark
+    return ""
+
+
 def solar_fault_signature(remark):
     text = unicodedata.normalize("NFKC", _text(remark)).casefold()
     text = re.split(r"\bfrom\b", text, maxsplit=1)[0]
     text = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", " ", text)
     text = re.sub(r"\b\d+(?:[.,]\d+)?\b", " ", text)
-    text = re.sub(r"[^a-z]+", " ", text)
-    return " ".join(text.split())
+    words = re.findall(r"[a-z]+", text)
+    stop_words = {"a", "and", "at", "by", "due", "from", "in", "on", "the", "to", "was", "with"}
+    normalized = set()
+    for word in words:
+        if word in stop_words:
+            continue
+        if word in {"failed", "failure", "issue", "outage", "trip", "tripped"}:
+            word = "fault"
+        elif word in {"boards", "card", "cards"}:
+            word = "card"
+        normalized.add(word)
+    return " ".join(sorted(normalized))
+
+
+_GRID_FAILURE_RE = re.compile(
+    r"\b(?:external grid|grid|feeder|transmission line|utility)\s+"
+    r"(?:failure|fault|outage|trip|tripped)\b",
+    re.IGNORECASE,
+)
+_WEATHER_SHUTDOWN_RE = re.compile(
+    r"\b(?:weather|rain|storm|thunder|wind)\s+"
+    r"(?:shutdown|shutdowns|precaution|precautionary|trip|tripped)\b"
+    r"|\bprecautionary shutdown\b",
+    re.IGNORECASE,
+)
+
+
+def _solar_downtime_group(row):
+    category = _text(row.get("event_category")).upper()
+    source = _text(row.get("event_category_source")).upper()
+    remark = _row_remark(row)
+    if source == "GF":
+        return "grid_failure"
+    if _GRID_FAILURE_RE.search(remark):
+        return "grid_failure"
+    if _WEATHER_SHUTDOWN_RE.search(remark):
+        return "external_shutdown"
+    if source == "S" or category == "SCHEDULED":
+        return "scheduled"
+    if source == "FM" or category == "FORCED_MAJOR":
+        return "forced_major"
+    if category == "EXTERNAL_FORCE_MAJEURE" and source != "FM":
+        return "external_shutdown"
+    return "unscheduled"
+
+
+def _fault_signature_similarity(first, second):
+    if first == second:
+        return 1.0
+    first_words = set(first.split())
+    second_words = set(second.split())
+    if not first_words or not second_words:
+        return 0.0
+    overlap = len(first_words & second_words) / len(first_words | second_words)
+    sequence = SequenceMatcher(None, first, second).ratio()
+    return max(overlap, sequence)
+
+
+def _same_solar_outage_condition(existing_rows, row):
+    existing_groups = {
+        _solar_downtime_group(existing)
+        for existing in existing_rows
+    }
+    new_group = _solar_downtime_group(row)
+    if new_group not in existing_groups:
+        equipment_groups = {"unscheduled", "forced_major"}
+        grid_overlap = (
+            new_group == "grid_failure"
+            and bool(existing_groups & equipment_groups)
+        ) or (
+            new_group in equipment_groups
+            and "grid_failure" in existing_groups
+        )
+        if not grid_overlap:
+            return False
+        row_start = row["_event_start_date"]
+        row_end = row["_event_end_date"]
+        if not any(
+            row_start <= existing["_event_end_date"]
+            and row_end >= existing["_event_start_date"]
+            for existing in existing_rows
+        ):
+            return False
+        combined_start = min(
+            [row_start, *[
+                existing["_event_start_date"]
+                for existing in existing_rows
+            ]]
+        )
+        combined_end = max(
+            [row_end, *[
+                existing["_event_end_date"]
+                for existing in existing_rows
+            ]]
+        )
+        if (combined_end - combined_start).days < 1:
+            return False
+    signature = row["_fault_signature"]
+    return any(
+        _fault_signature_similarity(existing["_fault_signature"], signature) >= 0.6
+        or (
+            new_group == "grid_failure"
+            and _solar_downtime_group(existing) in {"unscheduled", "forced_major"}
+        )
+        or (
+            new_group in {"unscheduled", "forced_major"}
+            and _solar_downtime_group(existing) == "grid_failure"
+        )
+        for existing in existing_rows
+    )
+
+
+def solar_episode_recurrence_key(row):
+    asset = _solar_asset(row).casefold()
+    code = _text(row.get("rds_code")).casefold()
+    signature = _text(row.get("fault_signature")) or solar_fault_signature(
+        row.get("breakdown_remarks")
+    )
+    if not asset or not signature:
+        return None
+    return (
+        asset,
+        code or _solar_component(row).casefold(),
+        _solar_downtime_group(row),
+        signature,
+    )
+
+
+def annotate_solar_episode_counts(episodes):
+    if episodes.empty:
+        result = episodes.copy()
+        result["episode_count"] = pd.Series(dtype=int)
+        return result
+    rows = episodes.to_dict("records")
+    keys = [solar_episode_recurrence_key(row) for row in rows]
+    counts = {}
+    for key in keys:
+        if key is not None:
+            counts[key] = counts.get(key, 0) + 1
+    result = episodes.copy()
+    result["episode_count"] = [
+        counts.get(key, 1) if key is not None else 1
+        for key in keys
+    ]
+    return result
+
+
+def filter_solar_repeated_episodes(episodes):
+    result = annotate_solar_episode_counts(episodes)
+    return result[result["episode_count"] >= 2].copy()
+
+
+def filter_solar_reliability_episodes(episodes):
+    if episodes.empty:
+        return episodes.copy()
+    if "reliability_eligible" not in episodes:
+        return episodes.copy()
+    eligible = episodes["reliability_eligible"].fillna(False).astype(bool)
+    return episodes[eligible].copy()
 
 
 def _hours(value, fallback=0.0):
@@ -38,15 +204,6 @@ def _hours(value, fallback=0.0):
     if pd.isna(parsed) or not isfinite(float(parsed)) or float(parsed) < 0:
         return fallback
     return float(parsed)
-
-
-def _event_category_rank(category):
-    return {
-        "SCHEDULED": 0,
-        "EXTERNAL_FORCE_MAJEURE": 1,
-        "UNSCHEDULED": 2,
-        "FORCED_MAJOR": 3,
-    }.get(_text(category).upper(), -1)
 
 
 def _make_episode(rows):
@@ -117,19 +274,52 @@ def _make_episode(rows):
             weather_counts,
             key=weather_counts.get,
         )
-    categories = [row.get("event_category") for row in rows]
-    has_unscheduled = any(
-        _text(category).upper() == "UNSCHEDULED"
-        for category in categories
-    )
-    if has_unscheduled and episode["actual_equipment_hrs"] >= 12.0:
+    source_groups = {
+        _solar_downtime_group(row)
+        for row in rows
+    }
+    equipment_groups = source_groups - {
+        "grid_failure",
+        "external_shutdown",
+        "scheduled",
+    }
+    if "forced_major" in equipment_groups:
+        source_group = "forced_major"
         episode["event_category"] = "FORCED_MAJOR"
-    else:
-        episode["event_category"] = max(
-            categories,
-            key=_event_category_rank,
-            default=None,
+    elif "unscheduled" in equipment_groups:
+        source_group = "unscheduled"
+        episode["event_category"] = (
+            "FORCED_MAJOR"
+            if episode["actual_equipment_hrs"] >= 12.0
+            else "UNSCHEDULED"
         )
+    elif "scheduled" in source_groups:
+        source_group = "scheduled"
+        episode["event_category"] = "SCHEDULED"
+    elif "grid_failure" in source_groups:
+        source_group = "grid_failure"
+        episode["event_category"] = "EXTERNAL_FORCE_MAJEURE"
+    else:
+        source_group = "external_shutdown"
+        episode["event_category"] = "EXTERNAL_FORCE_MAJEURE"
+    if source_group == "grid_failure":
+        downtime_source = "Grid Failure"
+    elif source_group == "external_shutdown":
+        downtime_source = "External Grid / Weather Shutdown"
+    elif source_group == "scheduled":
+        downtime_source = "Scheduled Maintenance"
+    elif source_group == "forced_major" or episode["event_category"] == "FORCED_MAJOR":
+        downtime_source = "Forced Major"
+    else:
+        downtime_source = "Unscheduled Maintenance"
+    is_external_shutdown = source_group in {
+        "grid_failure",
+        "external_shutdown",
+    }
+    episode["downtime_source"] = downtime_source
+    episode["is_external_shutdown"] = is_external_shutdown
+    episode["exclude_from_equipment_reliability"] = is_external_shutdown
+    episode["reliability_eligible"] = not is_external_shutdown
     return episode
 
 
@@ -151,10 +341,12 @@ def build_solar_breakdown_episodes(events):
             continue
         start_date = start_date.date()
         end_date = max(start_date, end_date.date())
-        remark = row.get("breakdown_remarks")
-        signature = solar_fault_signature(remark)
+        signature = solar_fault_signature(_row_remark(row))
         if not signature:
-            signature = f"missing-remark-{position}"
+            signature = (
+                f"{_solar_downtime_group(row)}-"
+                f"{_text(row.get('rds_code')).casefold() or 'unclassified'}"
+            )
 
         capacity = _hours(
             row.get("capacity_weighted_hrs"),
@@ -174,39 +366,72 @@ def build_solar_breakdown_episodes(events):
             _text(row.get("sub_asset_id"))
             or _text(row.get("loc_no"))
         )
+        row["equipment_unit"] = (
+            _text(row.get("equipment_unit"))
+            or solar_equipment_unit(row)
+        )
         rows.append(row)
 
     if not rows:
         return events.iloc[0:0].copy()
 
-    group_fields = ("sub_asset_id", "_fault_signature")
     grouped = {}
     for row in rows:
-        key = tuple(_text(row.get(field)).casefold() for field in group_fields)
+        key = _text(row.get("sub_asset_id")).casefold()
+        if not key:
+            key = f"missing-asset-{row['_event_date']}-{len(grouped)}"
         grouped.setdefault(key, []).append(row)
 
     episodes = []
     for group_rows in grouped.values():
-        group_rows.sort(key=lambda row: row["_event_date"])
-        current = []
-        prior_end_date = None
-        for row in group_rows:
-            event_start_date = row["_event_start_date"]
-            if (
-                prior_end_date is not None
-                and (event_start_date - prior_end_date).days > 1
-            ):
-                episodes.append(_make_episode(current))
-                current = []
-            current.append(row)
-            prior_end_date = max(
-                prior_end_date or row["_event_end_date"],
+        group_rows.sort(
+            key=lambda row: (
+                row["_event_start_date"],
                 row["_event_end_date"],
             )
-        if current:
+        )
+        current_groups = []
+        for row in group_rows:
+            event_start_date = row["_event_start_date"]
+            matching_groups = [
+                candidate
+                for candidate in current_groups
+                if (
+                    (event_start_date - max(
+                        item["_event_end_date"] for item in candidate
+                    )).days <= 1
+                    and _same_solar_outage_condition(candidate, row)
+                )
+            ]
+            if matching_groups:
+                selected_group = max(
+                    matching_groups,
+                    key=lambda candidate: max(
+                        _fault_signature_similarity(
+                            item["_fault_signature"],
+                            row["_fault_signature"],
+                        )
+                        for item in candidate
+                    ),
+                )
+                selected_group.append(row)
+                for candidate in matching_groups:
+                    if candidate is selected_group:
+                        continue
+                    selected_group.extend(candidate)
+                    current_groups.remove(candidate)
+                selected_group.sort(
+                    key=lambda item: (
+                        item["_event_start_date"],
+                        item["_event_end_date"],
+                    )
+                )
+            else:
+                current_groups.append([row])
+        for current in current_groups:
             episodes.append(_make_episode(current))
 
-    result = pd.DataFrame(episodes)
+    result = annotate_solar_episode_counts(pd.DataFrame(episodes))
     return result.sort_values(
         ["gen_date", "sub_asset_id", "rds_code"],
         na_position="last",
@@ -445,11 +670,12 @@ def solar_work_order_recommendation(rds_code, component=""):
 
 def build_solar_prescriptions(episodes, predictions):
     prescriptions = []
+    eligible_episodes = filter_solar_reliability_episodes(episodes)
     for prediction in predictions:
         asset = _text(prediction.get("asset"))
         rds_code = _text(prediction.get("rds_code"))
         provider = _text(prediction.get("provider"))
-        matching = episodes
+        matching = eligible_episodes
         if "loc_no" in matching:
             matching = matching[
                 matching["loc_no"].astype(str).str.strip() == asset
@@ -523,10 +749,47 @@ def build_solar_prescriptions(episodes, predictions):
         probability_value = (
             float(probability)
             if probability is not None and pd.notna(probability)
+            else None
+        )
+        exposure_probability = (
+            probability_value
+            if probability_value is not None
             else risk_index / 100
         )
+        predicted_downtime = _number(
+            prediction.get("predicted_mttr_hrs")
+        )
+        if predicted_downtime is None:
+            durations = pd.to_numeric(
+                matching.get(
+                    "actual_equipment_hrs",
+                    pd.Series(dtype=float),
+                ),
+                errors="coerce",
+            ).dropna()
+            predicted_downtime = (
+                float(durations.mean()) if not durations.empty else None
+            )
+        expected_downtime = (
+            predicted_downtime * probability_value
+            if predicted_downtime is not None
+            and probability_value is not None
+            else None
+        )
+        episode_mwh = pd.to_numeric(
+            matching.get(
+                "estimated_gen_loss_mwh",
+                pd.Series(dtype=float),
+            ),
+            errors="coerce",
+        ).dropna()
+        mwh_at_risk = (
+            float(episode_mwh.mean()) * probability_value
+            if not episode_mwh.empty and probability_value is not None
+            else None
+        )
         avoidable_loss = (
-            sum(event_exposures) / len(event_exposures) * probability_value
+            sum(event_exposures) / len(event_exposures) * exposure_probability
             if exposure_is_available and event_exposures
             else None
         )
@@ -537,14 +800,40 @@ def build_solar_prescriptions(episodes, predictions):
             if risk_index >= 50
             else "30 days"
         )
+        if risk_index >= 75:
+            action_type = "Urgent corrective maintenance"
+            recommendation = (
+                "Immediate inspection (within 24 hours): "
+                + solar_work_order_recommendation(rds_code, component)
+            )
+        elif risk_index >= 50:
+            action_type = "Preventive maintenance"
+            recommendation = (
+                "Schedule within 7 days: "
+                + solar_work_order_recommendation(rds_code, component)
+            )
+        else:
+            action_type = "Routine monitoring"
+            recommendation = (
+                "Monitor and verify at the next planned visit: "
+                + solar_work_order_recommendation(rds_code, component)
+            )
         prediction.update({
             "risk_index": risk_index,
-            "recommendation": solar_work_order_recommendation(
-                rds_code,
-                component,
-            ),
+            "recommendation": recommendation,
+            "action_type": action_type,
             "component": component,
             "actual_equipment_hrs": duration_hours,
+            "estimated_downtime_hours": (
+                round(expected_downtime, 2)
+                if expected_downtime is not None
+                else None
+            ),
+            "mwh_at_risk": (
+                round(mwh_at_risk, 3)
+                if mwh_at_risk is not None
+                else None
+            ),
             "failures_last_30d": int(failures_30d),
             "failures_last_90d": int(failures_90d),
             "last_event_date": (
@@ -580,6 +869,76 @@ def _solar_asset(row):
         or _text(row.get("asset_id"))
         or _text(row.get("loc_no"))
         or "Unknown asset"
+    )
+
+
+def solar_equipment_unit(row):
+    asset = _solar_asset(row).upper()
+    component = " ".join(
+        _text(row.get(field)).casefold()
+        for field in ("standard_component", "component", "system_name")
+    )
+    code = _text(row.get("rds_code")).upper()
+    if re.search(r"(?<![A-Z0-9])(?:INV|INVERTER)(?:[-_ ]?\d+)?(?![A-Z0-9])", asset):
+        return "Inverter"
+    if re.search(r"(?<![A-Z0-9])(?:FDR|FEEDER)(?:[-_ ]?\d+)?(?![A-Z0-9])", asset):
+        return "Feeder"
+    if re.search(r"(?<![A-Z0-9])(?:PTR|TRANSFORMER)(?:[-_ ]?\d+)?(?![A-Z0-9])", asset):
+        return "Transformer"
+    if "inverter" in component or code.startswith("MSA"):
+        return "Inverter"
+    if "feeder" in component or "grid" in component or code.startswith("MXA"):
+        return "Feeder"
+    if "transformer" in component or code.startswith("MSB"):
+        return "Transformer"
+    return None
+
+
+def _solar_site_key(row):
+    site = (
+        _text(row.get("parent_site"))
+        or _text(row.get("site"))
+        or _solar_asset(row).split("_", 1)[0]
+    )
+    return re.sub(r"[^a-z0-9]+", "", site.casefold())
+
+
+def solar_dataset_end_dates(generation_history):
+    if (
+        not isinstance(generation_history, pd.DataFrame)
+        or generation_history.empty
+        or "date" not in generation_history
+    ):
+        return {}
+    dates = pd.to_datetime(generation_history["date"], errors="coerce")
+    valid_dates = dates.dropna()
+    if valid_dates.empty:
+        return {}
+    end_dates = {"__default__": valid_dates.max().date()}
+    if "location" not in generation_history:
+        return end_dates
+
+    locations = generation_history["location"]
+    for location, event_date in zip(locations, dates):
+        if pd.isna(location) or pd.isna(event_date):
+            continue
+        key = _solar_site_key({"parent_site": location})
+        if not key:
+            continue
+        end_dates[key] = max(
+            end_dates.get(key, event_date.date()),
+            event_date.date(),
+        )
+    return end_dates
+
+
+def solar_dataset_end_date_for(dataset_end_dates, site=None):
+    if not isinstance(dataset_end_dates, dict):
+        return _date(dataset_end_dates)
+    site_key = _normalized_key(site)
+    return (
+        dataset_end_dates.get(site_key)
+        or dataset_end_dates.get("__default__")
     )
 
 
@@ -742,11 +1101,7 @@ def _remark_start_minutes(row):
         parsed = pd.to_datetime(row.get(field), errors="coerce")
         if pd.notna(parsed) and (parsed.hour or parsed.minute):
             return parsed.hour * 60 + parsed.minute
-    remark = _text(
-        row.get("raw_remark")
-        or row.get("breakdown_remarks")
-        or row.get("remarks")
-    )
+    remark = _row_remark(row)
     match = re.search(
         r"\bfrom\s+(\d{1,2})(?::(\d{2})|(\d{2}))?\s*(?:hrs?|hours?)?\b",
         remark,
@@ -767,27 +1122,62 @@ def _remark_start_minutes(row):
     return hour * 60 + minute
 
 
-def build_solar_recurrence_visualizations(events, episodes):
+def build_solar_recurrence_visualizations(
+    events,
+    episodes,
+    dataset_end_date=None,
+):
     event_rows = _records(events)
-    episode_rows = _records(episodes)
-    reference_dates = [
-        _event_date(row)
+    recurrence_episodes = filter_solar_repeated_episodes(
+        filter_solar_reliability_episodes(episodes)
+    )
+    episode_rows = _records(recurrence_episodes)
+
+    site_dates = {}
+    all_dates = []
+    for row in [*event_rows, *episode_rows]:
+        event_date = _event_date(row)
+        if event_date is not None:
+            all_dates.append(event_date)
+            site_dates.setdefault(_solar_site_key(row), []).append(event_date)
+    fallback_date = max(all_dates) if all_dates else None
+
+    def reference_date_for(row):
+        if isinstance(dataset_end_date, dict):
+            date_value = _date(
+                dataset_end_date.get(_solar_site_key(row))
+                or dataset_end_date.get("__default__")
+            )
+        else:
+            date_value = _date(dataset_end_date)
+        if date_value is not None:
+            return date_value
+        matching_dates = site_dates.get(_solar_site_key(row), [])
+        return max(matching_dates) if matching_dates else fallback_date
+
+    recurring_keys = {
+        solar_episode_recurrence_key(row)
         for row in episode_rows
-        if _event_date(row) is not None
-    ]
-    reference_date = max(reference_dates) if reference_dates else None
+    }
     grouped = {}
     for row in episode_rows:
         asset = _solar_asset(row)
         code = _text(row.get("rds_code"))
         component = _solar_component(row)
-        key = (asset, code, component)
+        key = (
+            asset,
+            code,
+            component,
+            _text(row.get("fault_signature")),
+            _text(row.get("downtime_source")),
+        )
         group = grouped.setdefault(key, [])
         group.append(row)
 
     bubble_points = []
     recurrence_table = []
-    for (asset, code, component), rows in grouped.items():
+    for (asset, code, component, fault_signature, downtime_source), rows in grouped.items():
+        reference_date = reference_date_for(rows[0])
         dates = sorted({
             _event_date(row)
             for row in rows
@@ -812,6 +1202,7 @@ def build_solar_recurrence_visualizations(events, episodes):
                 if cutoff is not None
                 and _event_date(row) is not None
                 and _event_date(row) >= cutoff
+                and _event_date(row) <= reference_date
             )
         recent_count = rolling_counts[90]
         weather_counts = {}
@@ -843,29 +1234,40 @@ def build_solar_recurrence_visualizations(events, episodes):
             "asset": asset,
             "rds_code": code,
             "component": component,
+            "fault_condition": fault_signature,
+            "downtime_source": downtime_source,
+            "episode_count": len(rows),
+            "dataset_end_date": (
+                reference_date.isoformat()
+                if reference_date is not None
+                else None
+            ),
             "mtbf_days": round(mtbf, 2) if mtbf is not None else None,
             "failures_90d": recent_count,
             "lost_mwh": round(lost_mwh, 4),
             "weather": dominant_weather,
             "weather_class": weather_class,
         })
-        if len(rows) > 1 and any(
+        if any(
             (_number(row.get("outage_days")) or 0) > 1
             for row in rows
         ):
-            pattern = "Repeated fault with extended outage"
-        elif len(rows) > 1 and weather_class == "rainy":
+            pattern = "Repeat fault with extended outage"
+        elif weather_class == "rainy":
             pattern = "Weather-associated repeat trips"
-        elif len(rows) > 1:
-            pattern = "Intermittent repeat fault"
-        elif any((_number(row.get("outage_days")) or 0) > 1 for row in rows):
-            pattern = "Extended single outage"
         else:
-            pattern = "Single recorded episode"
+            pattern = "Intermittent repeat fault"
         recurrence_table.append({
             "asset": asset,
             "rds_code": code,
             "component": component,
+            "fault_condition": fault_signature,
+            "downtime_source": downtime_source,
+            "is_external_shutdown": any(
+                bool(row.get("is_external_shutdown"))
+                for row in rows
+            ),
+            "episode_count": len(rows),
             "repeat_count": len(rows),
             "failures_last_30d": rolling_counts[30],
             "failures_last_90d": rolling_counts[90],
@@ -892,6 +1294,8 @@ def build_solar_recurrence_visualizations(events, episodes):
     ]
     daylight_counts = [0] * len(daylight_labels)
     for row in event_rows:
+        if solar_episode_recurrence_key(row) not in recurring_keys:
+            continue
         minute_of_day = _remark_start_minutes(row)
         if minute_of_day is None or not 360 <= minute_of_day < 1140:
             continue
@@ -930,7 +1334,9 @@ def _failure_probability(prediction, matching_events):
 
 
 def build_solar_predictive_visualizations(episodes, predictions):
-    episode_rows = _records(episodes)
+    episode_rows = _records(
+        filter_solar_reliability_episodes(episodes)
+    )
     prediction_rows = predictions or []
     health_cards = []
     weather_counts = {"dry": 0, "rainy": 0}
@@ -1099,10 +1505,21 @@ def build_solar_prescriptive_visualizations(episodes, work_orders):
     rows = _records(episodes)
     action_queue = []
     exposure_chart = []
+    workload_by_site = {}
     for work_order in work_orders or []:
         avoidable_loss = _number(work_order.get("avoidable_loss_inr"))
+        estimated_downtime = _number(
+            work_order.get("estimated_downtime_hours")
+        )
+        mwh_at_risk = _number(work_order.get("mwh_at_risk"))
+        site = _text(work_order.get("site")) or "Unknown site"
+        action_type = (
+            _text(work_order.get("action_type"))
+            or "Manual engineering review"
+        )
         action = {
             "asset": _text(work_order.get("asset")) or "Unknown asset",
+            "site": site,
             "rds_code": _text(work_order.get("rds_code")) or "Unclassified",
             "component": _text(work_order.get("component")) or "Unclassified",
             "weather_trigger": (
@@ -1110,11 +1527,18 @@ def build_solar_prescriptive_visualizations(episodes, work_orders):
                 or "Not established"
             ),
             "recommendation": _text(work_order.get("recommendation")),
+            "action_type": action_type,
             "risk_index": _number(work_order.get("risk_index")) or 0,
             "avoidable_loss_inr": avoidable_loss,
+            "estimated_downtime_hours": estimated_downtime,
+            "mwh_at_risk": mwh_at_risk,
             "target_sla": _text(work_order.get("target_sla")) or "30 days",
         }
         action_queue.append(action)
+        workload_by_site.setdefault(site, {})
+        workload_by_site[site][action_type] = (
+            workload_by_site[site].get(action_type, 0) + 1
+        )
         exposure_chart.append({
             "label": action["asset"],
             "avoidable_loss_inr": action["avoidable_loss_inr"],
@@ -1128,6 +1552,15 @@ def build_solar_prescriptive_visualizations(episodes, work_orders):
     )
     exposure_chart.sort(
         key=lambda item: -(item["avoidable_loss_inr"] or 0)
+    )
+    workload_labels = sorted(workload_by_site, key=str.casefold)
+    action_types = sorted(
+        {
+            action_type
+            for counts in workload_by_site.values()
+            for action_type in counts
+        },
+        key=str.casefold,
     )
 
     bottleneck_groups = {}
@@ -1186,6 +1619,19 @@ def build_solar_prescriptive_visualizations(episodes, work_orders):
         "spare_bottlenecks": bottlenecks,
         "seasonal_playbooks": playbooks,
         "preventive_exposure": exposure_chart,
+        "workload_by_site": {
+            "labels": workload_labels,
+            "datasets": [
+                {
+                    "label": action_type,
+                    "data": [
+                        workload_by_site[site].get(action_type, 0)
+                        for site in workload_labels
+                    ],
+                }
+                for action_type in action_types
+            ],
+        },
     }
 
 
@@ -1194,10 +1640,15 @@ def build_solar_visualization_context(
     episodes,
     predictions=None,
     work_orders=None,
+    dataset_end_date=None,
 ):
     return {
         "breakdown": build_solar_breakdown_visualizations(episodes),
-        "recurrence": build_solar_recurrence_visualizations(events, episodes),
+        "recurrence": build_solar_recurrence_visualizations(
+            events,
+            episodes,
+            dataset_end_date=dataset_end_date,
+        ),
         "predictive": build_solar_predictive_visualizations(
             episodes,
             predictions or [],

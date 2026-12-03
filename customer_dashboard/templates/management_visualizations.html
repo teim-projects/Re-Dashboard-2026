@@ -19,13 +19,13 @@
 
 <section class="mb-4" aria-labelledby="predictiveVisualizationsTitle">
     <h2 id="predictiveVisualizationsTitle" class="h5 fw-bold mb-3">
-        Fleet risk and expected impact
+        {% if energy_type == "solar" %}Solar fleet risk and expected impact{% else %}Fleet risk and expected impact{% endif %}
     </h2>
     <div class="row g-4 mb-4">
         <div class="col-xl-5">
             <div class="card shadow-sm h-100">
                 <div class="card-body">
-                    <h3 class="h6 fw-bold">Fleet failure-risk distribution</h3>
+                    <h3 class="h6 fw-bold">{% if energy_type == "solar" %}Solar fleet risk distribution{% else %}Fleet failure-risk distribution{% endif %}</h3>
                     <p class="small text-muted">Scored component states by estimated 30-day repeat-failure probability.</p>
                     {% if predictive_visualizations.risk_scored_count %}
                     <div class="predictive-chart-frame">
@@ -40,7 +40,7 @@
         <div class="col-xl-7">
             <div class="card shadow-sm h-100">
                 <div class="card-body">
-                    <h3 class="h6 fw-bold">Expected repeat failures by subsystem</h3>
+                    <h3 class="h6 fw-bold">{% if energy_type == "solar" %}30-day expected failures by subsystem{% else %}Expected repeat failures by subsystem{% endif %}</h3>
                     <p class="small text-muted">Sum of component 30-day probabilities; values are expected events, not whole-number counts.</p>
                     {% if predictive_visualizations.subsystem_ranking %}
                     <div class="predictive-chart-frame">

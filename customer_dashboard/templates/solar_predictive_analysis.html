@@ -6,6 +6,11 @@
 <div class="container-fluid py-4" style="margin-top: 60px;">
     <div class="mb-4">
         <h1 class="h3 fw-bold mb-1">Predictive Analysis</h1>
+        {% if data_synced_through %}
+        <span class="badge rounded-pill text-bg-light border text-secondary">
+            Data synced through {{ data_synced_through }}
+        </span>
+        {% endif %}
         <form method="get" action="{% url 'solar_predictive_analysis' %}" class="analysis-filter-shell analysis-filter-toolbar mt-3">
             <input type="hidden" name="energy_type" value="solar">
             <div class="analysis-filter-pill">

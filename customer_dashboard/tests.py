@@ -51,9 +51,14 @@ from customer_dashboard.predictive_analysis import (
 )
 from customer_dashboard.solar_analysis import (
     build_solar_breakdown_episodes,
+    build_solar_recurrence_visualizations,
+    build_solar_prescriptive_visualizations,
     build_solar_prescriptions,
     build_solar_visualization_context,
     calculate_solar_financial_exposure,
+    filter_solar_reliability_episodes,
+    filter_solar_repeated_episodes,
+    solar_dataset_end_dates,
     summarize_solar_episodes,
 )
 from customer_dashboard.recurrence_risk import (
@@ -1492,6 +1497,215 @@ class SolarBreakdownAnalysisTests(SimpleTestCase):
         )
         self.assertEqual(episode["event_category"], "FORCED_MAJOR")
 
+    def test_merges_adjacent_wording_variants_and_overlapping_feeder_trip(self):
+        events = pd.DataFrame([
+            {
+                "gen_date": "2024-07-01",
+                "parent_site": "Z-17",
+                "sub_asset_id": "Z-17_INV-01",
+                "loc_no": "Z-17_INV-01",
+                "rds_code": "MSA11",
+                "event_category": "UNSCHEDULED",
+                "event_category_source": "U",
+                "breakdown_remarks": "Inverter IGBT card failure",
+                "capacity_weighted_hrs": 1.0,
+                "actual_equipment_hrs": 2.0,
+            },
+            {
+                "gen_date": "2024-07-02",
+                "parent_site": "Z-17",
+                "sub_asset_id": "Z-17_INV-01",
+                "loc_no": "Z-17_INV-01",
+                "rds_code": "MSA11",
+                "event_category": "UNSCHEDULED",
+                "event_category_source": "U",
+                "breakdown_remarks": "IGBT card fault on inverter 01",
+                "capacity_weighted_hrs": 1.0,
+                "actual_equipment_hrs": 2.0,
+            },
+            {
+                "gen_date": "2024-07-02",
+                "parent_site": "Z-17",
+                "sub_asset_id": "Z-17_INV-01",
+                "loc_no": "Z-17_INV-01",
+                "rds_code": "MXA10",
+                "event_category": "EXTERNAL_FORCE_MAJEURE",
+                "event_category_source": "GF",
+                "breakdown_remarks": "Feeder tripped",
+                "capacity_weighted_hrs": 0.25,
+                "actual_equipment_hrs": 0.25,
+            },
+        ])
+
+        episodes = build_solar_breakdown_episodes(events)
+
+        self.assertEqual(len(episodes), 1)
+        episode = episodes.iloc[0]
+        self.assertEqual(episode["outage_days"], 2)
+        self.assertEqual(episode["downtime_source"], "Unscheduled Maintenance")
+        self.assertFalse(episode["is_external_shutdown"])
+        self.assertTrue(episode["reliability_eligible"])
+
+    def test_classifies_downtime_sources_and_external_reliability_eligibility(self):
+        events = pd.DataFrame([
+            {
+                "gen_date": "2024-07-01",
+                "sub_asset_id": "Z-17_INV-01",
+                "loc_no": "Z-17_INV-01",
+                "rds_code": "MSA11",
+                "event_category": "UNSCHEDULED",
+                "event_category_source": "U",
+                "breakdown_remarks": "Inverter cooling fan failure",
+                "actual_equipment_hrs": 1.0,
+            },
+            {
+                "gen_date": "2024-07-10",
+                "sub_asset_id": "Z-17_INV-01",
+                "loc_no": "Z-17_INV-01",
+                "rds_code": "MSA11",
+                "event_category": "EXTERNAL_FORCE_MAJEURE",
+                "event_category_source": "FM",
+                "breakdown_remarks": "Inverter power-stage failure",
+                "actual_equipment_hrs": 2.0,
+            },
+            {
+                "gen_date": "2024-07-20",
+                "sub_asset_id": "Z-17_INV-01",
+                "loc_no": "Z-17_INV-01",
+                "rds_code": "MXA10",
+                "event_category": "EXTERNAL_FORCE_MAJEURE",
+                "event_category_source": "GF",
+                "breakdown_remarks": "Feeder tripped",
+                "actual_equipment_hrs": 1.0,
+            },
+            {
+                "gen_date": "2024-07-30",
+                "sub_asset_id": "Z-17_INV-01",
+                "loc_no": "Z-17_INV-01",
+                "rds_code": "MSA11",
+                "event_category": "SCHEDULED",
+                "event_category_source": "S",
+                "breakdown_remarks": "Scheduled inspection",
+                "actual_equipment_hrs": 1.0,
+            },
+            {
+                "gen_date": "2024-08-10",
+                "sub_asset_id": "Z-17_INV-01",
+                "loc_no": "Z-17_INV-01",
+                "rds_code": "MSA11",
+                "event_category": "UNSCHEDULED",
+                "event_category_source": "U",
+                "breakdown_remarks": "Rain precautionary shutdown",
+                "actual_equipment_hrs": 1.0,
+            },
+        ])
+
+        episodes = build_solar_breakdown_episodes(events).set_index("gen_date")
+
+        self.assertEqual(
+            episodes.loc[pd.Timestamp("2024-07-01"), "downtime_source"],
+            "Unscheduled Maintenance",
+        )
+        self.assertEqual(
+            episodes.loc[pd.Timestamp("2024-07-10"), "downtime_source"],
+            "Forced Major",
+        )
+        self.assertEqual(
+            episodes.loc[pd.Timestamp("2024-07-20"), "downtime_source"],
+            "Grid Failure",
+        )
+        self.assertEqual(
+            episodes.loc[pd.Timestamp("2024-07-30"), "downtime_source"],
+            "Scheduled Maintenance",
+        )
+        self.assertEqual(
+            episodes.loc[pd.Timestamp("2024-08-10"), "downtime_source"],
+            "External Grid / Weather Shutdown",
+        )
+        self.assertEqual(len(filter_solar_reliability_episodes(episodes)), 3)
+
+    def test_rolling_counts_use_site_generation_dataset_end_date(self):
+        events = pd.DataFrame([
+            {
+                "gen_date": event_date,
+                "site": "Z-17",
+                "parent_site": "Z-17",
+                "sub_asset_id": "Z-17_INV-01",
+                "loc_no": "Z-17_INV-01",
+                "rds_code": "MSA11",
+                "event_category": "UNSCHEDULED",
+                "event_category_source": "U",
+                "breakdown_remarks": "Inverter IGBT failure",
+                "actual_equipment_hrs": 1.0,
+            }
+            for event_date in (
+                "2025-01-01",
+                "2025-02-15",
+                "2025-03-01",
+            )
+        ])
+        generation = pd.DataFrame([
+            {"date": "2025-03-10", "location": "Z 17"},
+            {"date": "2025-02-28", "location": "Z-17"},
+        ])
+        end_dates = solar_dataset_end_dates(generation)
+        episodes = build_solar_breakdown_episodes(events)
+        scored = analyze_recurrence_risk(
+            episodes,
+            dataset_end_dates=end_dates,
+        )
+
+        self.assertEqual(end_dates["z17"], date(2025, 3, 10))
+        self.assertEqual(scored["failures_last_30d"].tolist(), [2, 2, 2])
+        self.assertEqual(scored["failures_last_90d"].tolist(), [3, 3, 3])
+        self.assertEqual(scored["failures_last_365d"].tolist(), [3, 3, 3])
+        self.assertEqual(
+            summarize_recurrence_details(scored, end_dates)[0][0][
+                "breakdowns_90d"
+            ],
+            3,
+        )
+
+    def test_repeat_visualizations_exclude_single_occurrence_faults(self):
+        events = pd.DataFrame([
+            {
+                "gen_date": event_date,
+                "parent_site": "Z-17",
+                "sub_asset_id": "Z-17_INV-01",
+                "loc_no": "Z-17_INV-01",
+                "rds_code": "MSA11",
+                "event_category": "UNSCHEDULED",
+                "event_category_source": "U",
+                "breakdown_remarks": remark,
+                "actual_equipment_hrs": 1.0,
+            }
+            for event_date, remark in (
+                ("2025-01-01", "Inverter IGBT card failure"),
+                ("2025-01-10", "Inverter IGBT card failure"),
+                ("2025-01-15", "Inverter cooling fan failure"),
+            )
+        ])
+        episodes = build_solar_breakdown_episodes(events)
+        repeats = filter_solar_repeated_episodes(episodes)
+        visualizations = build_solar_recurrence_visualizations(
+            events,
+            episodes,
+            dataset_end_date={"z17": date(2025, 1, 20)},
+        )
+
+        self.assertEqual(len(repeats), 2)
+        self.assertTrue((repeats["episode_count"] >= 2).all())
+        self.assertEqual(len(visualizations["recurrence_table"]), 1)
+        self.assertEqual(
+            visualizations["recurrence_table"][0]["episode_count"],
+            2,
+        )
+        self.assertEqual(len(visualizations["bubble_matrix"]), 1)
+        self.assertEqual(
+            visualizations["recurrence_table"][0]["failures_last_30d"],
+            2,
+        )
+
     def test_solar_pages_render_distinct_visualization_sections(self):
         empty = pd.DataFrame()
         visualizations = build_solar_visualization_context(empty, empty)
@@ -1500,7 +1714,7 @@ class SolarBreakdownAnalysisTests(SimpleTestCase):
             "repetitive": ("Solar breakdown details", 4),
             "recurrence": ("Solar repeat breakdowns and weather", 2),
             "predictive": ("Solar component health and breakdown risk", 2),
-            "prescriptive": ("Prioritized solar maintenance tasks", 1),
+            "prescriptive": ("Prioritized solar maintenance tasks", 2),
         }
 
         for btype, (expected_section, chart_count) in expected_sections.items():
@@ -1638,14 +1852,17 @@ class SolarBreakdownAnalysisTests(SimpleTestCase):
             "rds_code": "MSA11",
             "standard_component": "IGBT Stack & Gate Driver Board",
             "actual_equipment_hrs": 12,
+            "estimated_gen_loss_mwh": 2,
             "failures_last_30d": 2,
             "failures_last_90d": 3,
         }])
         predictions = [{
             "asset": "Z-17_INV-01",
             "provider": "Provider A",
+            "site": "Z-17",
             "rds_code": "MSA11",
             "probability": 0.5,
+            "predicted_mttr_hrs": 6,
             "date": "2024-05-06",
         }]
 
@@ -1654,8 +1871,87 @@ class SolarBreakdownAnalysisTests(SimpleTestCase):
         self.assertEqual(len(work_orders), 1)
         self.assertEqual(work_orders[0]["risk_index"], 69)
         self.assertIn("IGBT", work_orders[0]["recommendation"])
+        self.assertIn("within 7 days", work_orders[0]["recommendation"])
+        self.assertEqual(work_orders[0]["action_type"], "Preventive maintenance")
+        self.assertEqual(work_orders[0]["estimated_downtime_hours"], 3)
+        self.assertEqual(work_orders[0]["mwh_at_risk"], 1)
         self.assertEqual(work_orders[0]["last_event_date"], pd.Timestamp("2024-05-06").date())
         self.assertEqual(work_orders[0]["target_sla"], "7 days")
+        visuals = build_solar_prescriptive_visualizations(
+            episodes,
+            work_orders,
+        )
+        self.assertEqual(visuals["workload_by_site"]["labels"], ["Z-17"])
+        self.assertEqual(
+            visuals["workload_by_site"]["datasets"][0]["data"],
+            [1],
+        )
+
+    def test_solar_prescriptive_exposure_is_unavailable_without_model_probability(self):
+        episodes = pd.DataFrame([{
+            "gen_date": "2024-05-06",
+            "loc_no": "Z-17_INV-01",
+            "provider": "Provider A",
+            "rds_code": "MSA11",
+            "actual_equipment_hrs": 12,
+            "estimated_gen_loss_mwh": 2,
+        }])
+        predictions = [{
+            "asset": "Z-17_INV-01",
+            "provider": "Provider A",
+            "rds_code": "MSA11",
+            "probability": None,
+            "predicted_mttr_hrs": 6,
+        }]
+
+        work_orders = build_solar_prescriptions(episodes, predictions)
+
+        self.assertIsNone(work_orders[0]["estimated_downtime_hours"])
+        self.assertIsNone(work_orders[0]["mwh_at_risk"])
+
+    def test_solar_equipment_unit_scope_filters_only_matching_unit(self):
+        events = pd.DataFrame([
+            {"site": "Z-17", "equipment_unit": "Inverter"},
+            {"site": "Z-17", "equipment_unit": "Feeder"},
+        ])
+
+        filtered = _apply_analysis_scope_filters(
+            events,
+            {"provider": "", "site": "", "state": "", "equipment_unit": "Feeder"},
+        )
+
+        self.assertEqual(filtered["equipment_unit"].tolist(), ["Feeder"])
+
+    @patch("accounts.models.RDSCatalog.objects.filter")
+    def test_solar_component_names_accept_events_without_rds_code(self, catalog_filter):
+        events = pd.DataFrame([{"standard_component": "Unknown"}])
+
+        result = _attach_predictive_component_names(events, "solar")
+
+        self.assertTrue(result["standard_component"].isna().all())
+        catalog_filter.assert_not_called()
+
+
+class SolarPredictiveWindowTests(SimpleTestCase):
+    @patch("customer_dashboard.predictive_analysis.build_predictive_training_data")
+    def test_solar_current_states_use_each_site_dataset_end_date(self, build_training):
+        states = [
+            {"asset": "recent", "provider": "P", "site": "Z-17", "rds_code": "MSA11", "component": "Inverter", "subsystem": "Inverter", "date": "2025-01-10", "failures_last_90d": 1, "tbf_days": 10},
+            {"asset": "old", "provider": "P", "site": "Z-17", "rds_code": "MSA11", "component": "Inverter", "subsystem": "Inverter", "date": "2024-12-31", "failures_last_90d": 1, "tbf_days": 10},
+            {"asset": "future", "provider": "P", "site": "Z-17", "rds_code": "MSA11", "component": "Inverter", "subsystem": "Inverter", "date": "2025-02-01", "failures_last_90d": 1, "tbf_days": 10},
+        ]
+        build_training.return_value = {
+            "classifier_rows": [],
+            "regression_rows": [],
+            "current_states": states,
+        }
+
+        result = analyze_predictive_failures(
+            pd.DataFrame(),
+            dataset_end_dates={"z17": date(2025, 1, 31)},
+        )
+
+        self.assertEqual([item["asset"] for item in result["predictions"]], ["recent"])
 
 
 class SolarDashboardPipelineIntegrationTests(SimpleTestCase):
@@ -1744,6 +2040,9 @@ class SolarDashboardPipelineIntegrationTests(SimpleTestCase):
             "customer_dashboard.views.analyze_predictive_failures",
             return_value=prediction_result,
         ) as analyze, patch(
+            "accounts.models.RDSCatalog.objects.filter",
+            return_value=MagicMock(),
+        ), patch(
             "customer_dashboard.views.render",
             return_value=response,
         ) as render:
@@ -1804,12 +2103,9 @@ class SolarDashboardPipelineIntegrationTests(SimpleTestCase):
         )
         self.assertEqual(
             visualizations["recurrence"]["daylight_trip_histogram"]["counts"][7],
-            1,
+            0,
         )
-        recurrence_row = visualizations["recurrence"]["recurrence_table"][0]
-        self.assertEqual(recurrence_row["failures_last_30d"], 1)
-        self.assertEqual(recurrence_row["failures_last_90d"], 1)
-        self.assertEqual(recurrence_row["failures_last_365d"], 1)
+        self.assertEqual(visualizations["recurrence"]["recurrence_table"], [])
         json.dumps(visualizations)
 
 class PredictiveAnalysisCacheKeyTests(SimpleTestCase):

@@ -75,13 +75,13 @@ document.addEventListener("DOMContentLoaded", function () {
                 </div>
                 <div class="risk-tier-label">{% if card.style == "critical" %}Critical{% elif card.style == "high" %}High{% elif card.style == "moderate" %}Moderate{% else %}Low{% endif %}</div>
                 <div class="risk-tier-count">{{ card.count }}</div>
-                <div class="risk-tier-caption">{% if energy_type == "solar" %}Assets{% else %}WTGs{% endif %}</div>
+                <div class="risk-tier-caption">{% if energy_type == "solar" %}Solar Assets{% else %}WTGs{% endif %}</div>
             </section>
         </div>
         {% endfor %}
     </div>
     <p class="small text-muted mb-4">
-        Each {% if energy_type == "solar" %}asset{% else %}WTG{% endif %} is counted once under its highest recurrence risk tier for the selected filters.
+        Each {% if energy_type == "solar" %}solar asset{% else %}WTG{% endif %} is counted once under its highest recurrence risk tier for the selected filters.
     </p>
     {% else %}
     <!-- KPI CARDS -->
@@ -134,7 +134,7 @@ document.addEventListener("DOMContentLoaded", function () {
                                 <i class="fa-solid fa-tower-broadcast"></i>
                             </div>
                             {% if most_repetitive_wtg %}
-                                <h3>{% if energy_type == "solar" %}Asset{% else %}WTG{% endif %} {{ most_repetitive_wtg }}</h3>
+                                <h3>{% if energy_type == "solar" %}Solar Asset{% else %}WTG{% endif %} {{ most_repetitive_wtg }}</h3>
                                 <p>{% if btype == "extended" %}Extended events{% elif btype == "recurrence" %}Events{% else %}Repetitions{% endif %}: {{ most_repetitions }}</p>
                             {% else %}
                                 <h3>–</h3>
@@ -165,7 +165,7 @@ document.addEventListener("DOMContentLoaded", function () {
         <div class="col-lg-5">
             <section class="card shadow-lg rounded-4 chart-card h-100">
                 <div class="card-header bg-primary text-white rounded-top-4">
-                    <h5 class="mb-0">{% if energy_type == "solar" %}Asset{% else %}WTG{% endif %} Distribution by Recurrence Risk</h5>
+                    <h5 class="mb-0">{% if energy_type == "solar" %}Solar Asset{% else %}WTG{% endif %} Distribution by Recurrence Risk</h5>
                 </div>
                 <div class="card-body" style="height:360px;">
                     <canvas id="riskTierChart"></canvas>
@@ -175,7 +175,7 @@ document.addEventListener("DOMContentLoaded", function () {
         <div class="col-lg-7">
             <section class="card shadow-lg rounded-4 chart-card h-100">
                 <div class="card-header bg-primary text-white rounded-top-4">
-                    <h5 class="mb-0">{% if energy_type == "solar" %}Asset{% else %}WTG{% endif %} Risk Distribution by OEM / Provider</h5>
+                    <h5 class="mb-0">{% if energy_type == "solar" %}Solar Asset{% else %}WTG{% endif %} Risk Distribution by OEM / Provider</h5>
                 </div>
                 <div class="card-body" style="height:360px;">
                     <canvas id="riskGroupChart"></canvas>
@@ -196,7 +196,7 @@ document.addEventListener("DOMContentLoaded", function () {
                     <table class="table table-hover align-middle mb-0">
                         <thead>
                             <tr>
-                                <th>{% if energy_type == "solar" %}Asset{% else %}WTG / Name{% endif %}</th>
+                                <th>{% if energy_type == "solar" %}Solar Asset{% else %}WTG / Name{% endif %}</th>
                                 <th>Site</th>
                                 <th>Breakdowns<br>in past 90 days</th>
                                 <th>Component at risk</th>
@@ -256,7 +256,7 @@ document.addEventListener("DOMContentLoaded", function () {
     </div>
     {{ risk_cards|json_script:"risk-tier-data" }}
     {{ risk_group_data|json_script:"risk-group-data" }}
-    {{ top_wtgs|json_script:"top-wtg-data" }}
+    {{ top_wtgs_last_90_days|json_script:"top-wtg-last-90-data" }}
     {{ subsystem_risk_data|json_script:"subsystem-risk-data" }}
     {{ recurrence_profile_data|json_script:"recurrence-profile-data" }}
     {% else %}
@@ -304,7 +304,7 @@ function sendBreakdownEmail() {
     <div class="col-md-4 alert-item alert-box {% if forloop.counter > 6 %}hidden-alert{% endif %}">
         <div class="alert-card shadow-sm {% if a.is_extended %}sev-high{% else %}sev-{{ a.severity|lower }}{% endif %}">
             <div class="d-flex justify-content-between align-items-center mb-2">
-                <span class="fw-bold text-primary">WTG {{ a.machine }}</span>
+                <span class="fw-bold text-primary">{% if energy_type == "solar" %}Solar Asset{% else %}WTG{% endif %} {{ a.machine }}</span>
 
                 {% if btype == "recurrence" %}
                     <span class="sev-badge {% if a.risk_tier == 'CRITICAL_RECURRENCE' %}sev-critical{% elif a.risk_tier == 'HIGH_RECURRENCE_RISK' %}sev-high{% elif a.risk_tier == 'MODERATE_RECURRENCE' %}sev-medium{% else %}sev-low{% endif %}">
@@ -726,7 +726,7 @@ document.addEventListener("DOMContentLoaded", function () {
 {% if btype == "recurrence" %}
     const riskTierData = JSON.parse(document.getElementById("risk-tier-data").textContent) || [];
     const riskGroupData = JSON.parse(document.getElementById("risk-group-data").textContent) || [];
-    const topWtgData = JSON.parse(document.getElementById("top-wtg-data").textContent) || [];
+    const topWtgLast90Data = JSON.parse(document.getElementById("top-wtg-last-90-data").textContent) || [];
     const subsystemRiskData = JSON.parse(document.getElementById("subsystem-risk-data").textContent) || [];
     const recurrenceProfileData = JSON.parse(document.getElementById("recurrence-profile-data").textContent) || [];
     const riskColors = {
@@ -799,11 +799,11 @@ document.addEventListener("DOMContentLoaded", function () {
     new Chart(document.getElementById("topWtgChart"), {
         type: "bar",
         data: {
-            labels: topWtgData.map(item => `${item.site} / ${item.wtg}`),
+            labels: topWtgLast90Data.map(item => `${item.site} / ${item.wtg}`),
             datasets: [{
                 label: "Breakdowns",
-                data: topWtgData.map(item => item.breakdowns_90d),
-                backgroundColor: topWtgData.map(item => riskColors[item.risk_tier]),
+                data: topWtgLast90Data.map(item => item.breakdowns_90d),
+                backgroundColor: topWtgLast90Data.map(item => riskColors[item.risk_tier]),
                 borderRadius: 4
             }]
         },

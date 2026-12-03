@@ -156,10 +156,26 @@ def summarize_recurrence_details(events, reference_date):
         numeric = pd.to_numeric(value, errors="coerce")
         return int(numeric) if pd.notna(numeric) else 0
 
+    def reference_date_for(row):
+        if not isinstance(reference_date, dict):
+            return reference_date
+        site = row.get("site")
+        site_key = re.sub(
+            r"[^a-z0-9]+",
+            "",
+            str(site or "").casefold(),
+        )
+        return _to_datetime(
+            reference_date.get(site_key)
+            or reference_date.get("__default__")
+        )
+
     for _, row in events.iterrows():
         asset = row.get("loc_no")
         risk_tier = row.get("risk_tier")
         event_start = row.get("event_start")
+        if isinstance(reference_date, dict):
+            event_start = _to_datetime(event_start)
         if asset is None or pd.isna(asset) or risk_tier not in _RISK_TIER_PRIORITY:
             continue
         machine = str(asset).strip()
@@ -167,6 +183,7 @@ def summarize_recurrence_details(events, reference_date):
             continue
 
         site = text_value(row.get("site"), "Unknown")
+        row_reference_date = reference_date_for(row)
         key = (site.casefold(), machine.casefold())
         turbine = turbine_data.setdefault(key, {
             "wtg": machine,
@@ -182,10 +199,15 @@ def summarize_recurrence_details(events, reference_date):
             turbine["risk_tier"] = risk_tier
 
         if (
-            reference_date is not None
-            and not pd.isna(reference_date)
-            and not pd.isna(event_start)
-            and event_start >= reference_date - timedelta(days=90)
+            row_reference_date is not None
+            and (
+                event_start is not None
+                if isinstance(reference_date, dict)
+                else not pd.isna(event_start)
+            )
+            and row_reference_date - timedelta(days=89)
+            <= event_start
+            <= row_reference_date
         ):
             turbine["breakdowns_90d"] += 1
 
@@ -315,7 +337,7 @@ def _component_code(value):
     return str(value).strip()
 
 
-def analyze_recurrence_risk(events):
+def analyze_recurrence_risk(events, dataset_end_dates=None):
     """Enrich breakdown events with chronological recurrence metrics and risk tiers."""
     result = events.copy()
     metric_names = (
@@ -395,6 +417,20 @@ def analyze_recurrence_risk(events):
         positions.sort(key=lambda position: (start_times[position], position))
         ordered_starts = [start_times[position] for position in positions]
         mean_tbf_values = []
+        dataset_end = None
+        if isinstance(dataset_end_dates, dict):
+            site = sites[positions[0]]
+            site_key = re.sub(
+                r"[^a-z0-9]+",
+                "",
+                str(site or "").casefold(),
+            )
+            dataset_end = _to_datetime(
+                dataset_end_dates.get(site_key)
+                or dataset_end_dates.get("__default__")
+            )
+        elif dataset_end_dates is not None:
+            dataset_end = _to_datetime(dataset_end_dates)
 
         for offset, position in enumerate(positions):
             code_key = _component_code(codes[position]).casefold()
@@ -420,13 +456,23 @@ def analyze_recurrence_risk(events):
 
             failure_counts = {}
             for window_days in (30, 90, 365):
-                first_in_window = bisect_left(
-                    ordered_starts,
-                    start - timedelta(days=window_days),
-                    0,
-                    offset + 1,
-                )
-                failure_counts[window_days] = offset + 1 - first_in_window
+                if dataset_end is not None:
+                    window_start = dataset_end - timedelta(
+                        days=window_days - 1
+                    )
+                    failure_counts[window_days] = sum(
+                        1
+                        for event_start in ordered_starts
+                        if window_start <= event_start <= dataset_end
+                    )
+                else:
+                    first_in_window = bisect_left(
+                        ordered_starts,
+                        start - timedelta(days=window_days),
+                        0,
+                        offset + 1,
+                    )
+                    failure_counts[window_days] = offset + 1 - first_in_window
 
             if (
                 code_key in {"uncategorized", "uncategorised", "unknown", "unmapped"}

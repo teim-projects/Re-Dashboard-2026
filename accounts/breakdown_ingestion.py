@@ -13,7 +13,9 @@ from django.utils import timezone
 from accounts.breakdown_mapping import (
     REQUIRED_BREAKDOWN_FIELDS,
     canonicalize_breakdown_dataframe,
+    normalize_solar_location_id,
 )
+from accounts.breakdown_event_category import event_category_source_code
 from accounts.models import BreakdownClassificationJob
 
 
@@ -48,6 +50,7 @@ SOLAR_BREAKDOWN_STORAGE_COLUMNS = {
     "sub_asset_id": "`sub_asset_id` VARCHAR(150) NULL",
     "capacity_weighted_hrs": "`capacity_weighted_hrs` FLOAT NULL",
     "actual_equipment_hrs": "`actual_equipment_hrs` FLOAT NULL",
+    "solar_record_key": "`solar_record_key` CHAR(64) NULL",
 }
 
 TIME_ONLY_PATTERN = re.compile(
@@ -90,6 +93,82 @@ def deduplicate_breakdown_dataframe(dataframe):
     return rows, before - len(rows)
 
 
+def is_solar_breakdown_table(table_name):
+    return bool(
+        re.search(
+            r"(?:^|_)solar(?:_[a-z0-9]+)*_breakdowndata$",
+            table_name,
+            re.IGNORECASE,
+        )
+    )
+
+
+def solar_breakdown_record_key(record):
+    def present(value):
+        if value is None:
+            return None
+        try:
+            if pd.isna(value):
+                return None
+        except (TypeError, ValueError):
+            pass
+        return value
+
+    site = normalize_solar_location_id(present(record.get("parent_site")))
+    asset = present(record.get("sub_asset_id"))
+    if asset is None:
+        asset = present(record.get("loc_no"))
+    if asset is not None:
+        asset = unicodedata.normalize("NFKC", str(asset)).strip()
+
+    if not site and asset and "_" in asset:
+        site, _ = asset.split("_", 1)
+        site = normalize_solar_location_id(site)
+    if not site:
+        site = normalize_solar_location_id(present(record.get("site")))
+
+    if asset and site and asset.casefold() == site.casefold():
+        asset = f"{site}_PLANT"
+    elif not asset and site:
+        asset = f"{site}_PLANT"
+
+    event_date = _event_date(record.get("gen_date"))
+    category = present(record.get("event_category_source"))
+    if category is None:
+        category = event_category_source_code(
+            present(record.get("event_category"))
+        )
+    if category is None:
+        category = present(record.get("event_category"))
+    if not site or not asset or not event_date or not category:
+        return None
+
+    return (
+        site.casefold(),
+        event_date.isoformat(),
+        asset.casefold(),
+        str(category).strip().casefold(),
+    )
+
+
+def _solar_record_key_fingerprint(record):
+    key = solar_breakdown_record_key(record)
+    payload = key or ("record", breakdown_record_fingerprint(record))
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def deduplicate_solar_breakdown_dataframe(dataframe):
+    rows, duplicate_count = deduplicate_breakdown_dataframe(dataframe)
+    rows["solar_record_key"] = rows.apply(
+        lambda row: _solar_record_key_fingerprint(row.to_dict()),
+        axis=1,
+    )
+    before = len(rows)
+    rows = rows.drop_duplicates(subset=["solar_record_key"], keep="first")
+    return rows, duplicate_count + before - len(rows)
+
+
 def enqueue_breakdown_classification_jobs(table_name, record_ids):
     if not record_ids:
         return
@@ -128,7 +207,8 @@ def ensure_breakdown_deduplication(table_name):
                     f"ALTER TABLE `{table_name}` ADD COLUMN {definition}"
                 )
                 existing_columns.add(column_name)
-        if re.search(r"_solar_breakdowndata$", table_name, re.IGNORECASE):
+        is_solar = is_solar_breakdown_table(table_name)
+        if is_solar:
             for column_name, definition in SOLAR_BREAKDOWN_STORAGE_COLUMNS.items():
                 if column_name not in existing_columns:
                     cursor.execute(
@@ -151,6 +231,51 @@ def ensure_breakdown_deduplication(table_name):
         indexes = {}
         for row in cursor.fetchall():
             indexes.setdefault(row[2], []).append(row)
+        has_unique_solar_key = any(
+            len(index_rows) == 1
+            and index_rows[0][1] == 0
+            and index_rows[0][4] == "solar_record_key"
+            for index_rows in indexes.values()
+        )
+        if is_solar and not has_unique_solar_key:
+            cursor.execute(
+                f"SELECT `id`, `parent_site`, `gen_date`, `loc_no`, "
+                f"`sub_asset_id`, `event_category_source`, `event_category`, "
+                f"`site`, `record_fingerprint` FROM `{table_name}` ORDER BY `id`"
+            )
+            columns = (
+                "id", "parent_site", "gen_date", "loc_no", "sub_asset_id",
+                "event_category_source", "event_category", "site",
+                "record_fingerprint",
+            )
+            seen_keys = set()
+            duplicate_ids = []
+            updates = []
+            for row in cursor.fetchall():
+                record = dict(zip(columns, row))
+                solar_key = _solar_record_key_fingerprint(record)
+                if solar_key in seen_keys:
+                    duplicate_ids.append(record["id"])
+                else:
+                    seen_keys.add(solar_key)
+                    updates.append((solar_key, record["id"]))
+            if duplicate_ids:
+                placeholders = ", ".join(["%s"] * len(duplicate_ids))
+                cursor.execute(
+                    f"DELETE FROM `{table_name}` WHERE `id` IN ({placeholders})",
+                    duplicate_ids,
+                )
+            if updates:
+                cursor.executemany(
+                    f"UPDATE `{table_name}` SET `solar_record_key` = %s "
+                    "WHERE `id` = %s",
+                    updates,
+                )
+            cursor.execute(
+                f"CREATE UNIQUE INDEX `uq_solar_breakdown_key` "
+                f"ON `{table_name}` (`solar_record_key`)"
+            )
+
         has_unique_fingerprint = any(
             len(index_rows) == 1
             and index_rows[0][1] == 0
@@ -218,7 +343,12 @@ def insert_canonical_breakdown_rows(table_name, dataframe):
             cursor.execute(f"SHOW COLUMNS FROM `{table_name}`")
             table_columns = {row[0].lower() for row in cursor.fetchall()}
 
-        rows, duplicate_count = deduplicate_breakdown_dataframe(dataframe)
+        if is_solar_breakdown_table(table_name):
+            rows, duplicate_count = deduplicate_solar_breakdown_dataframe(
+                dataframe
+            )
+        else:
+            rows, duplicate_count = deduplicate_breakdown_dataframe(dataframe)
         final_columns = [
             column for column in rows.columns
             if column.lower() in table_columns

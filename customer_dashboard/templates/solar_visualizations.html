@@ -47,7 +47,8 @@
                     <tr>
                         <th>Equipment item</th>
                         <th>Component</th>
-                        <th>Repeat breakdowns</th>
+                        <th>Downtime source</th>
+                        <th>Repeat episodes</th>
                         <th>Past 30 / 90 / 365 days</th>
                         <th>Avg repair time (hours)</th>
                         <th>Most common weather</th>
@@ -59,14 +60,15 @@
                     <tr>
                         <td>{{ row.asset }}</td>
                         <td>{{ row.rds_code }} — {{ row.component }}</td>
-                        <td>{{ row.repeat_count }}</td>
+                        <td>{{ row.downtime_source }}</td>
+                        <td>{{ row.episode_count }}</td>
                         <td>{{ row.failures_last_30d }} / {{ row.failures_last_90d }} / {{ row.failures_last_365d }}</td>
                         <td>{{ row.avg_mttr_hrs|default_if_none:"Unavailable" }}</td>
                         <td>{{ row.dominant_weather }}</td>
                         <td>{{ row.failure_pattern }}</td>
                     </tr>
                     {% empty %}
-                    <tr><td colspan="7" class="text-center text-muted">No recurrence episodes are available.</td></tr>
+                    <tr><td colspan="8" class="text-center text-muted">No recurrence episodes are available.</td></tr>
                     {% endfor %}
                 </tbody>
             </table>
@@ -137,7 +139,10 @@
                         <th>Equipment item</th>
                         <th>Component</th>
                         <th>Weather Trigger</th>
+                        <th>Action Type</th>
                         <th>Recommended O&amp;M Action</th>
+                        <th>Expected Downtime (h)</th>
+                        <th>MWh at Risk</th>
                         <th>Potential savings (₹)</th>
                         <th>Target completion</th>
                         <th>Risk score</th>
@@ -149,13 +154,16 @@
                         <td>{{ item.asset }}</td>
                         <td>{{ item.component }}</td>
                         <td>{{ item.weather_trigger }}</td>
+                        <td>{{ item.action_type }}</td>
                         <td>{{ item.recommendation }}</td>
+                        <td>{{ item.estimated_downtime_hours|default_if_none:"Unavailable"|floatformat:2 }}</td>
+                        <td>{{ item.mwh_at_risk|default_if_none:"Unavailable"|floatformat:3 }}</td>
                         <td>{% if item.avoidable_loss_inr != None %}₹{{ item.avoidable_loss_inr|floatformat:0 }}{% else %}Unavailable{% endif %}</td>
                         <td>{{ item.target_sla }}</td>
                         <td><span class="badge {% if item.risk_index >= 70 %}text-bg-danger{% elif item.risk_index >= 40 %}text-bg-warning{% else %}text-bg-success{% endif %}">{{ item.risk_index }}/100</span></td>
                     </tr>
                     {% empty %}
-                    <tr><td colspan="7" class="text-center text-muted">No eligible solar work orders are available.</td></tr>
+                    <tr><td colspan="10" class="text-center text-muted">No eligible solar work orders are available.</td></tr>
                     {% endfor %}
                 </tbody>
             </table>
@@ -189,10 +197,21 @@
                 </div>
             </div>
         </div>
-        <h3 class="h6 fw-bold">Potential 30-day savings by maintenance task</h3>
-        <div class="solar-chart-frame">
-            <canvas id="solarPreventiveExposure" aria-label="Solar avoidable exposure chart"></canvas>
+        <div class="row g-4">
+            <div class="col-xl-6">
+                <h3 class="h6 fw-bold">Potential 30-day savings by maintenance task</h3>
+                <div class="solar-chart-frame">
+                    <canvas id="solarPreventiveExposure" aria-label="Solar avoidable exposure chart"></canvas>
+                </div>
+            </div>
+            <div class="col-xl-6">
+                <h3 class="h6 fw-bold">Maintenance workload by site and action type</h3>
+                <div class="solar-chart-frame">
+                    <canvas id="solarPrescriptiveWorkload" aria-label="Solar maintenance workload by site and action type"></canvas>
+                </div>
+            </div>
         </div>
+        <p class="small text-muted mt-2 mb-0">Downtime and MWh at risk are probability-weighted 30-day estimates based on the model score and available solar episode history.</p>
     </div>
 </section>
 {% else %}
@@ -450,6 +469,32 @@ document.addEventListener("DOMContentLoaded", function () {
                 scales: { x: { beginAtZero: true } }
             }
         });
+        const workload = solar.prescriptive.workload_by_site || {};
+        if ((workload.labels || []).length) {
+            const actionColors = ["#dc3545", "#f0ad00", "#198754", "#3178c6"];
+            makeChart("solarPrescriptiveWorkload", {
+                type: "bar",
+                data: {
+                    labels: workload.labels,
+                    datasets: (workload.datasets || []).map((dataset, index) => ({
+                        label: dataset.label,
+                        data: dataset.data,
+                        backgroundColor: actionColors[index % actionColors.length]
+                    }))
+                },
+                options: {
+                    ...commonOptions,
+                    scales: {
+                        x: { stacked: true },
+                        y: {
+                            stacked: true,
+                            beginAtZero: true,
+                            title: { display: true, text: "Recommended work orders" }
+                        }
+                    }
+                }
+            });
+        }
     }
 });
 </script>

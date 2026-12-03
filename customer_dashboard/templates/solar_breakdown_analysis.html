@@ -53,9 +53,10 @@
             </div>
         </div>
 
+        {% if energy_type != "solar" %}
         <div class="analysis-filter-pill">
             <i class="fa-solid fa-fan text-success" aria-hidden="true"></i>
-            <label for="analysisWtg">{% if energy_type == "solar" %}Asset{% else %}WTG{% endif %}</label>
+            <label for="analysisWtg">WTG</label>
             <select class="analysis-filter-control" id="analysisWtg" name="wtg">
                 <option value="">All</option>
                 {% for m in wtg_options %}
@@ -63,6 +64,7 @@
                 {% endfor %}
             </select>
         </div>
+        {% endif %}
 
         <div class="analysis-filter-pill">
             <i class="fa-solid fa-filter text-secondary" aria-hidden="true"></i>
@@ -154,13 +156,13 @@ document.addEventListener("DOMContentLoaded", function () {
                 </div>
                 <div class="risk-tier-label">{% if card.style == "critical" %}Critical{% elif card.style == "high" %}High{% elif card.style == "moderate" %}Moderate{% else %}Low{% endif %}</div>
                 <div class="risk-tier-count">{{ card.count }}</div>
-                <div class="risk-tier-caption">{% if energy_type == "solar" %}Assets{% else %}WTGs{% endif %}</div>
+                <div class="risk-tier-caption">{% if energy_type == "solar" %}Solar Assets{% else %}WTGs{% endif %}</div>
             </section>
         </div>
         {% endfor %}
     </div>
     <p class="small text-muted mb-4">
-        Each {% if energy_type == "solar" %}asset{% else %}WTG{% endif %} is counted once under its highest recurrence risk tier for the selected filters.
+        Each {% if energy_type == "solar" %}solar asset{% else %}WTG{% endif %} is counted once under its highest recurrence risk tier for the selected filters.
     </p>
     {% else %}
     <!-- KPI CARDS -->
@@ -213,7 +215,7 @@ document.addEventListener("DOMContentLoaded", function () {
                                 <i class="fa-solid fa-tower-broadcast"></i>
                             </div>
                             {% if most_repetitive_wtg %}
-                                <h3>{% if energy_type == "solar" %}Asset{% else %}WTG{% endif %} {{ most_repetitive_wtg }}</h3>
+                                <h3>{% if energy_type == "solar" %}Solar Asset{% else %}WTG{% endif %} {{ most_repetitive_wtg }}</h3>
                                 <p>{% if btype == "extended" %}Extended events{% elif btype == "recurrence" %}Events{% else %}Repetitions{% endif %}: {{ most_repetitions }}</p>
                             {% else %}
                                 <h3>–</h3>
@@ -244,7 +246,7 @@ document.addEventListener("DOMContentLoaded", function () {
         <div class="col-lg-5">
             <section class="card shadow-lg rounded-4 chart-card h-100">
                 <div class="card-header bg-primary text-white rounded-top-4">
-                    <h5 class="mb-0">Breakdown risk by {% if energy_type == "solar" %}asset{% else %}WTG{% endif %}</h5>
+                    <h5 class="mb-0">Breakdown risk by {% if energy_type == "solar" %}solar asset{% else %}WTG{% endif %}</h5>
                 </div>
                 <div class="card-body" style="height:360px;">
                     <canvas id="riskTierChart"></canvas>
@@ -266,7 +268,7 @@ document.addEventListener("DOMContentLoaded", function () {
         <div class="col-lg-7">
             <section class="card shadow-lg rounded-4 chart-card h-100">
                 <div class="card-header bg-primary text-white rounded-top-4">
-                    <h5 class="mb-0">Highest-risk {% if energy_type == "solar" %}assets{% else %}WTGs{% endif %}</h5>
+                    <h5 class="mb-0">Highest-risk {% if energy_type == "solar" %}solar assets{% else %}WTGs{% endif %}</h5>
                     <small>
                         90-day breakdown counts through {{ recurrence_reference_date|default:"the latest available event" }}.
                     </small>
@@ -275,7 +277,7 @@ document.addEventListener("DOMContentLoaded", function () {
                     <table class="table table-hover align-middle mb-0">
                         <thead>
                             <tr>
-                                <th>{% if energy_type == "solar" %}Asset{% else %}WTG / Name{% endif %}</th>
+                                <th>{% if energy_type == "solar" %}Solar Asset{% else %}WTG / Name{% endif %}</th>
                                 <th>Site</th>
                                 <th>Breakdowns<br>in past 90 days</th>
                                 <th>Component at risk</th>
@@ -341,7 +343,7 @@ document.addEventListener("DOMContentLoaded", function () {
     {% else %}
     <div class="card shadow-lg rounded-4 mb-5 chart-card">
         <div class="card-header bg-primary text-white rounded-top-4 d-flex justify-content-between align-items-center">
-            <h5 class="mb-0">{% if btype == "extended" %}Long breakdowns by {% if energy_type == "solar" %}asset{% else %}WTG{% endif %}{% elif btype == "recurrence" %}Breakdown risk by {% if energy_type == "solar" %}asset{% else %}WTG{% endif %}{% else %}Repeat breakdowns by {% if energy_type == "solar" %}asset{% else %}WTG{% endif %}{% endif %}</h5>
+            <h5 class="mb-0">{% if btype == "extended" %}Long breakdowns by {% if energy_type == "solar" %}solar asset{% else %}WTG{% endif %}{% elif btype == "recurrence" %}Breakdown risk by {% if energy_type == "solar" %}solar asset{% else %}WTG{% endif %}{% else %}Repeat breakdowns by {% if energy_type == "solar" %}solar asset{% else %}WTG{% endif %}{% endif %}</h5>
         </div>
         <div class="card-body" style="height:360px;">
             <canvas id="breakChart"></canvas>
@@ -383,7 +385,7 @@ function sendBreakdownEmail() {
             {% if btype == "extended" %}
             <tr>
                 <th>#</th>
-                <th>WTG / Asset</th>
+                <th>{% if energy_type == "solar" %}Solar Asset{% else %}WTG{% endif %}</th>
                 <th>Provider</th>
                 <th>Component</th>
                 <th>Start date</th>
@@ -395,7 +397,7 @@ function sendBreakdownEmail() {
             {% else %}
             <tr>
                 <th>#</th>
-                <th>WTG / Asset</th>
+                <th>{% if energy_type == "solar" %}Solar Asset{% else %}WTG{% endif %}</th>
                 <th>Provider</th>
                 <th>Breakdown details</th>
                 <th>Date</th>

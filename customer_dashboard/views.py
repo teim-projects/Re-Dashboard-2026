@@ -6387,6 +6387,11 @@ from .solar_analysis import (
     build_solar_prescriptions,
     build_solar_visualization_context,
     calculate_solar_financial_exposure,
+    filter_solar_reliability_episodes,
+    filter_solar_repeated_episodes,
+    solar_equipment_unit,
+    solar_dataset_end_date_for,
+    solar_dataset_end_dates,
     summarize_solar_episodes,
 )
 from .models import PrescriptiveWorkOrder
@@ -6551,6 +6556,8 @@ def _build_analysis_scope_filters(
         "site": "Site",
         "state": "State",
     }
+    if "equipment_unit" in events.columns:
+        labels["equipment_unit"] = "Equipment Unit"
     scope_filters = []
     for field, label in labels.items():
         if field in events.columns:
@@ -6616,6 +6623,16 @@ def _attach_predictive_component_names(events, energy_type):
             "unmapped remark",
             "unclassified",
         })
+        if energy_type == "solar":
+            raw_code = (
+                result["rds_code"].astype("string").str.strip()
+                if "rds_code" in result
+                else pd.Series(pd.NA, index=result.index, dtype="string")
+            )
+            placeholders |= result[field].astype("string").str.fullmatch(
+                r"[A-Za-z]{2,5}\d{2,4}",
+                na=False,
+            ) | result[field].astype("string").str.strip().eq(raw_code)
         result.loc[placeholders, field] = pd.NA
 
     if "rds_code" not in result:
@@ -6821,9 +6838,12 @@ def _breakdown_analysis(
         if recurrence_only
         else default_btype or request.GET.get("btype", "repetitive")
     )
+    scope_filter_fields = ("provider", "site", "state")
+    if energy_type == "solar":
+        scope_filter_fields += ("equipment_unit",)
     selected_scope_filters = {
         field: request.GET.get(field, "").strip()
-        for field in ("provider", "site", "state")
+        for field in scope_filter_fields
     }
     scope_filter_context = {"scope_filters": []}
     threshold_options = {
@@ -6925,7 +6945,11 @@ def _breakdown_analysis(
             )
 
     recurrence_cache_key = None
-    recurrence_filter_fields = ("provider", "site", "state", "loc_no")
+    recurrence_filter_fields = (
+        ("provider", "site", "state", "equipment_unit")
+        if energy_type == "solar"
+        else ("provider", "site", "state", "loc_no")
+    )
     selected_recurrence_filters = {
         field: request.GET.get(field, "").strip()
         for field in recurrence_filter_fields
@@ -6964,7 +6988,8 @@ def _breakdown_analysis(
                 f"{btype}:provider-table-source-v2:solar-visualizations-v1:"
                 "management-visualizations-v1:component-display-v1:"
                 "scope-filters-v1:dual-regression-v1:"
-                "prescriptive-visualizations-v1:provider-history-v1"
+                "prescriptive-visualizations-v1:provider-history-v1:"
+                "solar-live-risk-30d-v1:solar-equipment-unit-v1"
                 if energy_type == "solar"
                 else (
                     f"{btype}:provider-table-source-v2:"
@@ -7137,6 +7162,8 @@ def _breakdown_analysis(
     df["duration_hours"] = pd.to_numeric(durations, errors="coerce")
     solar_summary = None
     solar_source_events = None
+    solar_dataset_end_date = {}
+    data_synced_through = None
     if energy_type == "solar":
         parent_fallback = df["site"] if "site" in df else df["loc_no"]
         _fill_missing_solar_scope_column(
@@ -7147,6 +7174,7 @@ def _breakdown_analysis(
         _fill_missing_solar_scope_column(df, "sub_asset_id", df["loc_no"])
         df["loc_no"] = df["sub_asset_id"]
         df["site"] = df["parent_site"]
+        df["equipment_unit"] = df.apply(solar_equipment_unit, axis=1)
         provider_options = [
             _breakdown_provider_from_table(
                 source_table,
@@ -7185,8 +7213,47 @@ def _breakdown_analysis(
             analysis_tables,
             all_tables,
         )
+        solar_dataset_end_date = solar_dataset_end_dates(generation_history)
+        if not solar_dataset_end_date and not df.empty:
+            solar_dataset_end_date = solar_dataset_end_dates(pd.DataFrame({
+                "date": df["gen_date"],
+                "location": df["parent_site"],
+            }))
+        synced_date = solar_dataset_end_date_for(
+            solar_dataset_end_date,
+            selected_scope_filters.get("site"),
+        )
+        if synced_date is not None:
+            data_synced_through = pd.Timestamp(synced_date).strftime(
+                "%Y-%m-%d"
+            )
         df = calculate_solar_financial_exposure(df, generation_history)
-        df = analyze_recurrence_risk(df)
+        recurrence_source = filter_solar_reliability_episodes(df)
+        if btype in {"repetitive", "recurrence"}:
+            recurrence_source = filter_solar_repeated_episodes(
+                recurrence_source
+            )
+        scored_episodes = analyze_recurrence_risk(
+            recurrence_source,
+            dataset_end_dates=solar_dataset_end_date,
+        )
+        recurrence_metrics = (
+            "event_start",
+            "event_end",
+            "previous_start",
+            "previous_end",
+            "previous_remark",
+            "tbf_days",
+            "cumulative_failure_count",
+            "failures_last_30d",
+            "failures_last_90d",
+            "failures_last_365d",
+            "mtbf_days",
+            "risk_tier",
+        )
+        for metric in recurrence_metrics:
+            df[metric] = scored_episodes[metric].reindex(df.index)
+        df["risk_tier"] = df["risk_tier"].fillna("NORMAL")
         solar_summary = summarize_solar_episodes(df)
     else:
         provider_options = [
@@ -7211,10 +7278,27 @@ def _breakdown_analysis(
         df = build_consecutive_breakdown_episodes(df)
 
     if btype in {"predictive", "prescriptive"}:
-        if btype == "predictive":
+        if btype == "predictive" or energy_type == "solar":
             df = _attach_predictive_component_names(df, energy_type)
-        analysis = analyze_predictive_failures(df, regression_target)
+        predictive_events = (
+            filter_solar_reliability_episodes(df)
+            if energy_type == "solar"
+            else df
+        )
+        if energy_type == "solar":
+            analysis = analyze_predictive_failures(
+                predictive_events,
+                regression_target,
+                dataset_end_dates=solar_dataset_end_date,
+            )
+        else:
+            analysis = analyze_predictive_failures(
+                predictive_events,
+                regression_target,
+            )
         analysis.update(scope_filter_context)
+        if energy_type == "solar":
+            analysis["data_synced_through"] = data_synced_through
         work_orders = []
         if energy_type == "solar" and btype == "prescriptive":
             work_orders = build_solar_prescriptions(df, analysis["predictions"])
@@ -7240,6 +7324,7 @@ def _breakdown_analysis(
                 df,
                 predictions=analysis.get("predictions", []),
                 work_orders=work_orders,
+                dataset_end_date=solar_dataset_end_date,
             )
             analysis["solar_visualizations"] = solar_visualizations
         if btype == "prescriptive":
@@ -7302,7 +7387,14 @@ def _breakdown_analysis(
                 lambda code: catalog.get(str(code).strip(), {}).get(field)
             )
             df[field] = df[field].where(df[field].notna(), mapped_values)
-        recurrence_reference_date = df["event_start"].max()
+        recurrence_reference_date = (
+            pd.to_datetime(
+                solar_dataset_end_date.get("__default__"),
+                errors="coerce",
+            )
+            if energy_type == "solar"
+            else df["event_start"].max()
+        )
     else:
         recurrence_reference_date = None
     wtg_options = sorted(df["loc_no"].dropna().astype(str).unique().tolist())
@@ -7316,8 +7408,11 @@ def _breakdown_analysis(
             "provider": "OEM / Provider",
             "site": "Site name",
             "state": "State name",
-            "loc_no": "Asset ID" if energy_type == "solar" else "WTG number",
         }
+        if energy_type == "solar":
+            recurrence_filter_labels["equipment_unit"] = "Equipment Unit"
+        else:
+            recurrence_filter_labels["loc_no"] = "WTG number"
         recurrence_filter_options = {}
         for field in recurrence_filter_fields:
             values = (
@@ -7387,6 +7482,13 @@ def _breakdown_analysis(
             })
         df = df[df["gen_date"] < parsed_date_to.normalize() + pd.Timedelta(days=1)]
 
+    if energy_type == "solar" and btype == "repetitive":
+        df = filter_solar_repeated_episodes(df)
+    elif energy_type == "solar" and btype == "recurrence":
+        df = filter_solar_repeated_episodes(
+            filter_solar_reliability_episodes(df)
+        )
+
     if energy_type == "solar":
         solar_summary = summarize_solar_episodes(df)
         solar_events_for_visualizations = solar_source_events.copy()
@@ -7420,6 +7522,7 @@ def _breakdown_analysis(
         solar_visualizations = build_solar_visualization_context(
             solar_events_for_visualizations,
             df,
+            dataset_end_date=solar_dataset_end_date,
         )
     else:
         solar_visualizations = None
@@ -7447,6 +7550,7 @@ def _breakdown_analysis(
             "risk_cards": [],
             "risk_group_data": [],
             "top_wtgs": [],
+            "top_wtgs_last_90_days": [],
             "subsystem_risk_data": [],
             "recurrence_profile_data": [],
             "recurrence_reference_date": (
@@ -7484,8 +7588,20 @@ def _breakdown_analysis(
         tier_counts, _ = summarize_wtg_risk(df)
         risk_group_data = summarize_risk_groups(df, "provider")
         top_wtgs, subsystem_risk_data, recurrence_profile_data = (
-            summarize_recurrence_details(df, recurrence_reference_date)
+            summarize_recurrence_details(
+                df,
+                (
+                    solar_dataset_end_date
+                    if energy_type == "solar"
+                    else recurrence_reference_date
+                ),
+            )
         )
+        top_wtgs_last_90_days = [
+            item
+            for item in top_wtgs
+            if item["breakdowns_90d"] > 0
+        ]
         risk_cards = [
             {
                 "key": risk_tier,
@@ -7579,6 +7695,7 @@ def _breakdown_analysis(
             "selected_recurrence_filters": selected_recurrence_filters,
             "risk_group_data": risk_group_data,
             "top_wtgs": top_wtgs,
+            "top_wtgs_last_90_days": top_wtgs_last_90_days,
             "subsystem_risk_data": subsystem_risk_data,
             "recurrence_profile_data": recurrence_profile_data,
             "recurrence_reference_date": (
